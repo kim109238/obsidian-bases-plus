@@ -12,13 +12,14 @@
  *
  * 사용:
  *   node plugin/test/preview/render.cjs <모드> [옵션]
- *     모드   table(기본) · sized · grouped · paged · ordering · valueOrder · editing · embed · modal · compare
- *     옵션   --dark  --width=900px  --sim(호버·포커스 강제)  --shot[=파일]  --probe  --lang=ko
+ *     모드   table(기본) · sized · sizedGap · grouped · paged · ordering · valueOrder · editing · embed · modal · compare
+ *     옵션   --dark  --width=900px  --sim(호버·포커스 강제)  --shot[=파일]  --probe  --measure  --lang=ko
  *
  * 캡처(--shot)는 `chrome-headless-shell` 빌드로만 된다 — 풀 Chrome for Testing 은 라스터화에서 멈춘다.
  *
  *   예) node plugin/test/preview/render.cjs compare --shot
  *       node plugin/test/preview/render.cjs table --probe        # computed 값 JSON 을 stdout 으로
+ *       node plugin/test/preview/render.cjs table --measure      # 열 폭 실측 JSON (표-6 원인 확정·회귀 감시)
  *
  * 산출물은 `out/` 에 쌓이고 리포에 들어가지 않는다.
  *
@@ -120,6 +121,24 @@ const SPANS = [
 	['2026-08-12', null],
 ];
 
+/**
+ * 열마다 "브라우저가 재면 나올 폭"을 심는다. 우리 코드는 재는 동안의 **셀 상자**를 보므로 헤더 칸과
+ * 본문 칸에 같은 값을 넣는다. 레이아웃이 없는 Node 에서 폭 계산 경로를 태우는 유일한 방법이다.
+ */
+function seedColumnWidths(containerEl, widths) {
+	const heads = containerEl.findAll('bases-plus-th');
+	widths.forEach((width, i) => {
+		if (heads[i]) heads[i].offsetWidth = width;
+	});
+
+	for (const row of containerEl.findAll('bases-plus-row')) {
+		const cells = row.findAll('bases-plus-cell');
+		widths.forEach((width, i) => {
+			if (cells[i]) cells[i].offsetWidth = width;
+		});
+	}
+}
+
 /** @param count 목업 행 3개를 되풀이해 늘린다 — 페이징은 행이 여러 페이지로 나뉘어야 보인다. */
 function makeEntries(count) {
 	const rows = count
@@ -140,6 +159,8 @@ function makeEntries(count) {
 			'note.due': date(due),
 			'note.priority': num(priority),
 			'note.tags': list(['아주 긴 알약 내용이라 칸을 넘긴다', '검수 대기']),
+			// 넘치지 않는 알약 칸 — 표-7 은 넘칠 때·안 넘칠 때 둘 다 봐야 한다(스크롤이 생겨야 밀린다).
+			'note.짧은태그': list(['검수']),
 			'note.빈날짜': empty(),
 			'note.완료': bool(true),
 			'note.빈체크': empty(),
@@ -164,7 +185,8 @@ async function mountView(stored, data, viewType, vault) {
 	const app = {
 		renderContext: {},
 		vault: {
-			getConfig: (k) => (k === 'propertiesInDocument' ? 'visible' : undefined),
+			// 모드가 vault.propertiesInDocument 를 주면 그 값으로 — 속성 편집 안내 띠를 세우는 경로다.
+			getConfig: (k) => (k === 'propertiesInDocument' ? (vault && vault.propertiesInDocument) || 'visible' : undefined),
 			getFileByPath: (path) => (vault ? vault.files[path] || null : null),
 			// 달력의 태스크 수집이 읽는 자리(d.ts 공개). 모드가 넘긴 본문을 그대로 돌려준다.
 			cachedRead: async (file) => (vault && vault.contents ? vault.contents[file.path] || '' : ''),
@@ -175,13 +197,14 @@ async function mountView(stored, data, viewType, vault) {
 		metadataTypeManager: {
 			getPropertyInfo: (key) => ({
 				name: key,
-				widget: { 빈날짜: 'date', due: 'date', 시작: 'date', 종료: 'date', priority: 'number', tags: 'tags', status: 'text', 완료: 'checkbox', 빈체크: 'checkbox' }[key] || 'text',
+				widget: { 빈날짜: 'date', due: 'date', 시작: 'date', 종료: 'date', priority: 'number', tags: 'tags', 짧은태그: 'tags', status: 'text', 완료: 'checkbox', 빈체크: 'checkbox' }[key] || 'text',
 			}),
 		},
 		fileManager: { async processFrontMatter() {}, async renameFile() {} },
 		// 연관 파일이 쓰는 공개 표면. 볼트가 없으므로 모드가 넘긴 최소 링크 그래프를 쓴다.
 		metadataCache: {
-			resolvedLinks: {},
+			// 링크 그래프도 볼트가 들고 온다 — 연관 파일 모드(1.1 타임라인-1)가 이 자리를 읽는다.
+			resolvedLinks: (vault && vault.links) || {},
 			getFileCache: (file) => (vault ? vault.caches[file?.path] || null : null),
 			getFirstLinkpathDest: (link) => (vault ? vault.files['notes/' + link + '.md'] || vault.files[link] || null : null),
 			fileToLinktext: (file) => file.basename,
@@ -212,8 +235,147 @@ async function mountView(stored, data, viewType, vault) {
  * 타임라인 — 두 판이 한 줄로 묶이는지, 축 최하층 바닥과 열 이름 줄 바닥이 같은 y 인지,
  * 이름이 보이는 구간 왼쪽 + 8px 에 서는지를 **computed 값으로** 본다(명세 J1).
  */
+/**
+ * 칸반 표본 — 열 셋(진행중·대기·완료)에 카드가 흩어져 있고, 하나는 **빈 열**이라 60px 자리가 남는지
+ * 보인다. 카드 내용은 달력 칩과 같은 모듈이라 제목·체크박스·값 알약·속성 두 줄이 그대로 온다.
+ */
+function kanbanEntries() {
+	const rows = [
+		['표 열 폭이 화면마다 어긋나는 것 고치기', '진행중', '2026-09-05', true],
+		['모달에서 슬래시 커맨드가 새는 것', '진행중', '2026-09-08', false],
+		['달력 태스크 날짜 규칙', '대기', '2026-09-12', false],
+		['칸반 골격', '대기', null, false],
+		['색표 아홉째', '완료', '2026-08-20', true],
+	];
+
+	return rows.map(([name, status, due, done]) => ({
+		file: { basename: name, name: `${name}.md`, path: `notes/${name}.md`, extension: 'md', stat: { mtime: 0 } },
+		getValue: (prop) =>
+			({
+				'file.file': link(name),
+				'note.status': text(status),
+				'note.due': due ? date(due) : empty(),
+				'note.완료': bool(done),
+			}[prop] || null),
+	}));
+}
+
+const KANBAN_PROPS = ['file.name', 'note.due', 'note.완료'];
+
+/** 그룹 하나 = 열 하나. 빈 열은 결과에 없어도 **세션 기억**으로 남지만, 표본에서는 데이터로 만든다. */
+function kanbanGroups(entries) {
+	const of = (status) => entries.filter((entry) => String(entry.getValue('note.status')) === status);
+
+	return [
+		{ key: text('진행중'), hasKey: () => true, entries: of('진행중') },
+		{ key: text('대기'), hasKey: () => true, entries: of('대기') },
+		{ key: text('완료'), hasKey: () => true, entries: of('완료') },
+		{ key: text('보류'), hasKey: () => true, entries: [] },
+	];
+}
+
+async function mountKanban(stored, groupBy) {
+	const entries = kanbanEntries();
+	const mounted = await mountView(
+		Object.assign({ checkboxProperty: 'note.완료', listProperty: 'note.status' }, stored),
+		{ data: entries, properties: KANBAN_PROPS, groupedData: kanbanGroups(entries) },
+		'bases-plus-kanban'
+	);
+
+	mounted.view.config.groupBy = groupBy || { property: 'note.status', direction: 'ASC' };
+	mounted.view.allProperties = KANBAN_PROPS;
+	mounted.view.onDataUpdated();
+
+	return mounted;
+}
+
 const TIMELINE_PROPS = ['file.name', 'note.status', 'note.시작', 'note.종료'];
 const TIMELINE_STORED = { startDate: 'note.시작', endDate: 'note.종료' };
+
+/**
+ * 연관 파일 화면(1.1 타임라인-1). 부모 `Note A` 가 쿼리 밖 파일 둘과 **쿼리 안 파일 하나**를 가리킨다 —
+ * 중복 허용이 화면에 드러나야 하고, 하나는 날짜가 없어 트랙이 비는 경우까지 한 장에 담긴다.
+ */
+async function mountOutlinks(options) {
+	const opts = options || {};
+	const entries = makeEntries();
+	const vault = {
+		files: {
+			'notes/코워크 이관 문서.md': { basename: '코워크 이관 문서', path: 'notes/코워크 이관 문서.md', extension: 'md' },
+			'notes/측정 기준 정리.md': { basename: '측정 기준 정리', path: 'notes/측정 기준 정리.md', extension: 'md' },
+			'notes/Note B.md': { basename: 'Note B', path: 'notes/Note B.md', extension: 'md' },
+		},
+		caches: {
+			'notes/코워크 이관 문서.md': { frontmatter: { 시작: '2026-08-05', 종료: '2026-08-08' } },
+			// 날짜가 없다 — 트랙은 비고 왼쪽 이름은 그대로 남는다(F3).
+			'notes/측정 기준 정리.md': { frontmatter: {} },
+			'notes/Note B.md': { frontmatter: { 시작: '2026-08-12', 종료: '2026-08-14' } },
+		},
+		links: {
+			'notes/Note A.md': {
+				'notes/코워크 이관 문서.md': 1,
+				'notes/측정 기준 정리.md': 1,
+				// 쿼리 행으로 이미 있는 파일 — 중복 허용이라 연관으로 또 나온다.
+				'notes/Note B.md': 1,
+			},
+		},
+	};
+
+	// 둘째 부모 — 그룹이 갈린 표본에서 **다른 그룹의 부모**도 펼쳐 두 자리 모두 격자를 잰다.
+	if (opts.secondParent) vault.links['notes/Note C with a deliberately long title.md'] = { 'notes/Note B.md': 1 };
+
+	const mounted = await mountView(
+		Object.assign({ showOutlinks: true }, TIMELINE_STORED, opts.stored || {}),
+		{ data: entries, properties: opts.properties || TIMELINE_PROPS, groupedData: opts.groupedData ? opts.groupedData(entries) : undefined },
+		'bases-plus-timeline',
+		vault
+	);
+
+	if (opts.groupBy) {
+		mounted.view.config.groupBy = opts.groupBy;
+		mounted.view.onDataUpdated();
+	}
+
+	// 열 폭은 브라우저가 재야 나온다 — 실물처럼 잰 값을 심고 다시 그린다(`autoWidth` 와 같은 관행).
+	if (opts.widths) {
+		seedColumnWidths(mounted.containerEl, opts.widths);
+		mounted.view.onDataUpdated();
+	}
+
+	if (opts.expand !== false) {
+		const toggles = mounted.containerEl.findAll('bases-plus-tl-link-toggle').filter((el) => !el.hasClass('is-empty'));
+		if (toggles.length === 0) throw new Error('연관 파일 화살표가 안 섰다 — 링크 그래프가 뷰에 안 닿았다');
+		for (const toggleEl of opts.secondParent ? toggles : toggles.slice(0, 1)) toggleEl.dispatch('click', { button: 0 });
+	}
+
+	if (opts.scrollLeft) {
+		const scrollEl = mounted.containerEl.find('bases-plus-timeline');
+		scrollEl.scrollLeft = opts.scrollLeft;
+		scrollEl.clientWidth = 883;
+		scrollEl.dispatch('scroll');
+		scrollEl.setAttr('data-scroll-left', String(opts.scrollLeft));
+	}
+
+	return mounted;
+}
+
+/**
+ * 마스터 1.1 확인 발견 2 의 조건 — 그룹 · **행 수동 순서** · 속성 열 넷 · 가로 스크롤.
+ * 연관 행이 윗줄과 같은 격자(여백 열·칸 경계·트랙 시작)에 서는지를 `outlinkGrid` probe 가 잰다.
+ */
+function outlinksGridOptions(extra) {
+	return Object.assign({
+		stored: { manualOrderEnabled: true, timelineLabelWidth: 520 },
+		properties: ['file.name', 'note.시작', 'note.status', 'note.tags'],
+		groupedData: (entries) => [
+			{ key: text('진행중'), hasKey: () => true, entries: [entries[0], entries[1]] },
+			{ key: text('완료'), hasKey: () => true, entries: [entries[2]] },
+		],
+		groupBy: { property: 'note.status', direction: 'ASC' },
+		widths: [230, 125, 74, 78],
+		secondParent: true,
+	}, extra || {});
+}
 
 /** 축이 화면보다 넓어지는 데이터. 가로 스크롤이 있어야 확정 7 ⓑ 를 잴 수 있다. */
 function wideEntries() {
@@ -248,7 +410,12 @@ function calDay(day) {
 }
 
 function calendarEntries() {
-	// [이름, 시작일, 종료일] — 4~9 는 반드시 주 경계를 넘고, 20 일에는 다섯이 몰려 +N 이 선다.
+	/*
+	 * [이름, 시작일, 종료일, 상태] — 4~9 는 반드시 주 경계를 넘고, 20 일에는 다섯이 몰려 +N 이 선다.
+	 * 상태를 안 적으면 `진행중` 이다. 마지막 줄만 **일부러 긴 값**을 들려 값 알약의 말줄임을 태운다(달력-4) —
+	 * 짧은 값만 있으면 `clipped` 가 늘 false 라 말줄임이 죽어도 probe 가 못 잡는다.
+	 * 자리는 여유 있는 11 일이다. 20 일에 세우면 그 칸의 `+N` 이 달라진다.
+	 */
 	const rows = [
 		['1차 계획 완료 하기', 4, 9],
 		['기획 시나리오', 12, 13],
@@ -259,16 +426,17 @@ function calendarEntries() {
 		['열 구성 검토', 20, null],
 		['회고', 20, null],
 		['날짜 없는 노트', null, null],
+		['알약 말줄임 표본', 11, null, '검토 대기 — 2차 확인 필요'],
 	];
 
-	return rows.map(([name, from, to]) => ({
+	return rows.map(([name, from, to, status]) => ({
 		file: { basename: name, name: `${name}.md`, path: `notes/${name}.md`, extension: 'md', stat: { mtime: 0 } },
 		getValue: (prop) =>
 			({
 				'file.file': link(name),
 				'note.시작': from ? date(calDay(from)) : empty(),
 				'note.종료': to ? date(calDay(to)) : empty(),
-				'note.status': text('진행중'),
+				'note.status': text(status || '진행중'),
 				'note.due': date(calDay(Math.min(28, (to || from || 1) + 2))),
 				'note.완료': bool(name.length % 2 === 0),
 			}[prop] || null),
@@ -281,11 +449,15 @@ function calendarVault(entries) {
 	const contents = {};
 	const caches = {};
 
+	/*
+	 * 완료일·취소일을 **기한과 다른 날**로 둔다(1.1 달력-1). 셋 다 같은 날이면 "상태가 칸을 정한다"는
+	 * 규칙이 화면에서 확인되지 않는다 — 규칙이 죽어도 같은 칸에 서기 때문이다.
+	 */
 	contents[host.path] = [
 		'# 업무',
 		`- [ ] 측정 기준 정리 📅 ${calDay(14)}`,
-		`- [x] 코워크 이관 📅 ${calDay(14)} ✅ ${calDay(14)}`,
-		`- [-] 취소된 일 📅 ${calDay(14)} ❌ ${calDay(14)}`,
+		`- [x] 코워크 이관 📅 ${calDay(14)} ✅ ${calDay(16)}`,
+		`- [-] 취소된 일 📅 ${calDay(14)} ❌ ${calDay(17)}`,
 	].join('\n');
 	caches[host.path] = {
 		listItems: [
@@ -330,7 +502,11 @@ const GRAPH_STORED = {
 	yUnits: ['만원', '명'],
 };
 /** 아홉 줄 — 여덟 색을 다 쓰고 아홉째가 첫째 색으로 돌아오는 자리까지 본다(C2). */
-const GRAPH_MANY_Y = ['note.y1', 'note.y2', 'note.y3', 'note.y4', 'note.y5', 'note.y6', 'note.y7', 'note.y8', 'note.y9'];
+/**
+ * 팔레트를 한 바퀴 다 돌고 **한 칸 더** 가는 개수다. 2026-08-28 에 팔레트가 아홉 칸이 되면서(1.1 타임라인-4)
+ * 돌려 쓰기와 파선이 열째로 밀렸다 — 아홉이면 그 자리를 화면에서 볼 수 없다.
+ */
+const GRAPH_MANY_Y = ['note.y1', 'note.y2', 'note.y3', 'note.y4', 'note.y5', 'note.y6', 'note.y7', 'note.y8', 'note.y9', 'note.y10'];
 /**
  * 무대 치수 — `--probe` 로 실측한 `.bases-plus-graph-plot` 의 상자다(883 × 209 · 기본 폭 900px 기준).
  * **하네스에는 레이아웃이 없어** 뷰가 재는 값이 0 이 되므로 여기서 심어 준다 — 실물에서는
@@ -375,6 +551,49 @@ function graphEntries(count, seriesCount) {
 	}
 
 	return out;
+}
+
+/**
+ * 좁은 값 구간(1.1 그래프-1). 값이 70~75 라 **0 을 포함하는 축에서는 선이 바닥에 붙어 평평해진다** —
+ * 마스터가 "작은 범위에서 너무 차이가 커서 흐름을 볼 수 없음" 이라고 한 그 화면이다.
+ */
+function graphNarrow() {
+	const values = [70, 73, 71, 75, 72, 74, 70, 73];
+
+	return values.map((y, i) => {
+		const at = new Date(2026, 7, 1 + i * 4);
+		const pad = (n) => (n < 10 ? `0${n}` : String(n));
+		const name = `Note ${i + 1}`;
+
+		return {
+			file: { basename: name, name: `${name}.md`, path: `notes/${name}.md`, extension: 'md' },
+			getValue: (prop) => ({
+				'file.file': link(name),
+				'file.name': text(name),
+				'note.날짜': date(`${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`),
+				'note.매출': num(y),
+			})[prop] || empty(),
+		};
+	});
+}
+
+/** 범위 밖으로 나가는 값 둘 — 하나는 위, 하나는 아래다. 잘리는 쪽이 한 방향만이면 규칙이 덜 드러난다. */
+function graphNarrowOutliers() {
+	return [200, 5].map((y, i) => {
+		const at = new Date(2026, 7, 33 + i * 4);
+		const pad = (n) => (n < 10 ? `0${n}` : String(n));
+		const name = `Out ${i + 1}`;
+
+		return {
+			file: { basename: name, name: `${name}.md`, path: `notes/${name}.md`, extension: 'md' },
+			getValue: (prop) => ({
+				'file.file': link(name),
+				'file.name': text(name),
+				'note.날짜': date(`${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`),
+				'note.매출': num(y),
+			})[prop] || empty(),
+		};
+	});
 }
 
 async function mountGraph(stored, entries, plotHeight, properties) {
@@ -442,11 +661,22 @@ const MODES = {
 	/**
 	 * 전 열이 확정 폭이고 **합이 화면보다 넓은** 상태 — 가로 스크롤과 함께, 넘치는 구간에서도 행 구분선·
 	 * 테두리가 끝까지 그려지는지 본다. 표가 화면 폭에서 끝나면 오른쪽 열들 사이에 선 없는 빈 띠가 생긴다
-	 * (마스터 9차 2번 · 캡처 211651).
+	 * (마스터 9차 2번).
 	 */
 	async sized() {
 		const entries = makeEntries();
 		const columnSize = { 'file.name': 400, 'note.status': 300, 'note.due': 300, 'note.priority': 200 };
+		const { containerEl } = await mountView({ columnSize }, { data: entries, properties: PROPS });
+		return serialize(containerEl);
+	},
+
+	/**
+	 * 전 열이 확정 폭이고 **합이 화면보다 좁은** 상태 — 마지막 열 오른쪽에 빈 자리가 남는다(표-6 의
+	 * "마지막 컬럼이 화면에 맞춰 채워지지 않는다"). `--measure` 의 `lastColumn.gap` 이 그 자리를 잰다.
+	 */
+	async sizedGap() {
+		const entries = makeEntries();
+		const columnSize = { 'file.name': 150, 'note.status': 100, 'note.due': 120, 'note.priority': 80 };
 		const { containerEl } = await mountView({ columnSize }, { data: entries, properties: PROPS });
 		return serialize(containerEl);
 	},
@@ -469,6 +699,89 @@ const MODES = {
 		click(1, 3);
 		click(2, 4);
 		click(0, 5);
+
+		return serialize(containerEl);
+	},
+
+	/**
+	 * 자동 열 폭(표-6 · C2·C3) — 폭을 안 정한 표. 비마지막 열은 내용에 맞고 마지막 열이 화면을 채운다.
+	 *
+	 * **폭은 심어 준다.** 프리뷰는 Node 에서 뷰를 돌려 DOM 을 직렬화하므로 그 안에는 레이아웃이 없다
+	 * (실물에서는 `is-measuring` 이 켜진 순간 브라우저가 재 준다). 심는 값은 이 표본을 브라우저에서
+	 * 실제로 잰 고유 폭이다 — `--measure` 의 `고유폭` 열이 그 출처이고, 그래프 뷰가 플롯 높이를 심는 것과
+	 * 같은 관행이다.
+	 */
+	async autoWidth() {
+		const entries = makeEntries();
+		const { containerEl, view } = await mountView({}, { data: entries, properties: PROPS });
+		seedColumnWidths(containerEl, [230, 74, 125, 78]);
+		view.onDataUpdated();
+
+		return serialize(containerEl);
+	},
+
+	/** 열이 하나면 그 열이 화면을 꽉 채운다(C1). */
+	async autoWidthSingle() {
+		const entries = makeEntries();
+		const { containerEl, view } = await mountView({}, { data: entries, properties: ['file.name'] });
+		seedColumnWidths(containerEl, [230]);
+		view.onDataUpdated();
+
+		return serialize(containerEl);
+	},
+
+	/**
+	 * 알약 칸 두 경우를 한 화면에 — 알약이 칸을 **넘칠 때**(가로 스크롤이 생긴다)와 **안 넘칠 때**.
+	 * 표-7(태그 x 를 한 번에 지우기)의 원인이 "입력칸에 포커스가 가며 컨테이너가 스크롤돼 x 가 커서 밑에서
+	 * 사라진다" 라 두 경우를 나란히 재야 한다. probe 의 `chipFocusScroll` 이 그 스크롤을 직접 잰다.
+	 */
+	async chips() {
+		const entries = makeEntries();
+		const { containerEl } = await mountView({}, {
+			data: entries,
+			properties: ['file.name', 'note.tags', 'note.짧은태그'],
+		});
+		return serialize(containerEl);
+	},
+
+	/**
+	 * 알약을 그 자리에서 고치는 중(표-4). 첫 알약을 더블클릭해 입력 상태로 둔다.
+	 */
+	async chipsEditing() {
+		const entries = makeEntries();
+		const { containerEl } = await mountView({}, {
+			data: entries,
+			properties: ['file.name', 'note.tags', 'note.짧은태그'],
+		});
+		const cell = containerEl.findAll('bases-plus-row')[0].findAll('bases-plus-cell')[1];
+		cell.findAll('multi-select-pill')[0].dispatch('dblclick');
+
+		return serialize(containerEl);
+	},
+
+	/**
+	 * 항목을 다른 그룹으로 끌어 옮기는 중(공통-1) — 대상 헤딩이 강조된 상태.
+	 * 실제 드래그는 정적 페이지로 재현할 수 없어 그 표시만 세운다.
+	 */
+	async groupMove() {
+		const entries = makeEntries();
+		const { containerEl, view } = await mountView(
+			{ manualOrderEnabled: true },
+			{
+				data: entries,
+				properties: PROPS,
+				groupedData: [
+					{ key: text('진행중'), hasKey: () => true, entries: [entries[0], entries[1]] },
+					{ key: text('완료'), hasKey: () => true, entries: [entries[2]] },
+				],
+			}
+		);
+		view.config.groupBy = { property: 'note.status', direction: 'ASC' };
+		view.onDataUpdated();
+
+		// 끌고 있는 행과, 놓을 그룹.
+		containerEl.findAll('bases-plus-row')[0].addClass('is-being-dragged');
+		containerEl.findAll('bases-plus-group-heading')[1].addClass('is-drop-target');
 
 		return serialize(containerEl);
 	},
@@ -540,11 +853,15 @@ const MODES = {
 		return serialize(modal.containerEl);
 	},
 
-	/** 모달 — 코어 닫기 X 와 우리 버튼이 겹치지 않는지 본다. */
-	async modal() {
+	/**
+	 * 노트 모달 한 장. `propertiesInDocument` 만 갈아 두 모드가 같은 코드를 탄다 —
+	 * 안내 띠가 붙었을 때만 자리가 달라지므로 그것 말고는 흔들 이유가 없다.
+	 */
+	async _modalPage(setting) {
 		const entries = makeEntries();
 		entries[0].file = { basename: 'Demo', name: 'Demo.base', path: 'Demo.base', extension: 'base' };
-		const { containerEl } = await mountView({}, { data: [entries[0]], properties: PROPS });
+		const vault = { files: {}, contents: {}, propertiesInDocument: setting || 'visible' };
+		const { containerEl } = await mountView({}, { data: [entries[0]], properties: PROPS }, undefined, vault);
 
 		containerEl.find('bases-plus-cell').dispatch('click', { target: { closest: () => ({}) }, button: 0 });
 		await new Promise((resolve) => setImmediate(resolve));
@@ -555,10 +872,55 @@ const MODES = {
 		// 닫기 버튼은 스텁이 이미 코어와 같은 클래스로 만든다 — 여기서는 아이콘 자리(--icon-m)만 채워
 		// 실물과 같은 26×26 박스가 되게 한다. 비워 두면 폭이 0 이라 위치 검수가 헛돈다.
 		modal.closeButtonEl.createSpan({ cls: 'mock-close-icon' });
-		const leafEl = modal.contentEl.find('bases-plus-modal-leaf');
-		if (leafEl) leafEl.createDiv({ cls: 'mock-editor', text: '(노트 편집기 자리)' });
+		// 편집기 본문은 스텁이 빈 상자로 두므로 높이를 가진 덩어리를 넣어 준다 — 머리띠 아래 자리를 봐야 한다.
+		const contentEl = modal.contentEl.find('view-content');
+		if (contentEl) contentEl.createDiv({ cls: 'mock-editor', text: '(노트 편집기 자리)' });
 
 		return serialize(modal.containerEl);
+	},
+
+	/** 모달 — 편집기 머리띠가 서고 코어 닫기 X 와 액션 버튼이 겹치지 않는지 본다. */
+	async modal() {
+		return MODES._modalPage('visible');
+	},
+
+	/** 속성 편집 안내 띠가 뜨는 경우 — 그 띠가 편집기 **아래**에 서야 X 와 겹치지 않는다. */
+	async modalNotice() {
+		return MODES._modalPage('hidden');
+	},
+
+	/**
+	 * 모달 안에서 연 층이 모달 뒤로 숨지 않는가(모달-1 후속 — 마스터 확인 "버튼을 누르면 나오는 화면이 모달 뒤로").
+	 *
+	 * 코어는 base 툴바 메뉴·새 항목 팝오버·링크 미리보기를 **body 직속**에 붙이고 `--layer-popover`(30)로 세운다.
+	 * 모달 컨테이너는 같은 body 직속에 `--layer-modal`(50)이라 그대로면 모달 밑에 깔린다. 그래서 이 모드는
+	 * 작업 공간 밖, body 직속에 층을 **코어가 붙이는 순서대로** 세운다(1.15.0 app.js 오프셋 — Modal.open 1230168,
+	 * 툴바 메뉴 `presenter.show(body)` 2116345, HoverPopover.position 2153665, 새 항목 안내 2210611).
+	 *
+	 *   [앞] 모달보다 먼저 열린 툴바 메뉴(대조군 — 모달 밑에 남아야 한다)
+	 *   우리 노트 모달(번들이 만든 트리 그대로)
+	 *   [뒤] 툴바 메뉴 · 새 항목 팝오버 · 새 항목 안내(툴팁) — 모달 위에 서야 한다
+	 *   [뒤] 코어 메뉴(우클릭·더보기) · 제안 목록 · 툴팁 — 원래부터 모달 위다(대조군 — 표식이 없어도 위여야 한다)
+	 *   [뒤] 나중에 열린 다른 모달(대조군 — 위 층들을 덮어야 한다)
+	 *
+	 * 코어 층의 요소는 손으로 쓴다 — 우리 코드가 만드는 것이 아니고, 클래스와 붙는 자리만 실물과 같으면 된다.
+	 * 우리 쪽 증거(모달 컨테이너의 클래스)는 번들이 만든 트리에서 나온다.
+	 */
+	async modalLayers() {
+		const modalHtml = await MODES._modalPage('visible');
+		const box = (left, top, width, height) => `left:${left}px;top:${top}px;width:${width}px;height:${height}px;`;
+
+		return [
+			`<div class="menu bases-toolbar-menu" data-layer="menuBefore" style="${box(40, 120, 160, 120)}"><div class="menu-scroll">먼저 열린 메뉴</div></div>`,
+			modalHtml,
+			`<div class="menu bases-toolbar-menu" data-layer="toolbarMenu" style="${box(620, 90, 220, 260)}"><div class="menu-scroll">속성 · 정렬 · 필터</div></div>`,
+			`<div class="popover hover-popover bases-new-item-popover" data-layer="newItemPopover" style="${box(260, 220, 240, 160)}"><div class="markdown-embed">새 항목</div></div>`,
+			`<div class="tooltip bases-filter-query-message" data-layer="newItemMessage" style="${box(300, 420, 200, 40)}transform:none;">필터에 걸러졌다</div>`,
+			`<div class="menu" data-layer="coreMenu" style="${box(90, 300, 140, 90)}"><div class="menu-scroll">코어 메뉴</div></div>`,
+			`<div class="suggestion-container" data-layer="suggestion" style="${box(560, 400, 180, 80)}">제안 목록</div>`,
+			`<div class="tooltip" data-layer="tooltip" style="${box(120, 470, 120, 30)}transform:none;">툴팁</div>`,
+			`<div class="modal-container mod-dim" data-layer="laterModal"><div class="modal-bg"></div><div class="modal" style="width:300px;height:200px;"><div class="modal-content">나중에 열린 모달</div></div></div>`,
+		].join('');
 	},
 
 	/**
@@ -595,7 +957,7 @@ const MODES = {
 		const { containerEl } = await mountCalendar({ showTasks: true });
 		const more = containerEl
 			.findAll('bases-plus-cal-more')
-			.filter((el) => !el.hidden)[0];
+			.filter((el) => el.style.display !== 'none')[0];
 		if (more) more.dispatch('click');
 
 		return serialize(containerEl);
@@ -631,6 +993,82 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
+	/**
+	 * 1.1 묶음 4 의 달력 셋을 한 화면에 세운다.
+	 *
+	 * - 진행중 막대(달력-6) — 종료가 없는 항목이 오늘까지 늘고, 그 끝이 점선이며 손잡이가 없다
+	 * - 제목 앞 알약(달력-5) — 체크박스가 아닌 속성이라 글리프 대신 알약이 선다
+	 * - 표시 3택(달력-3) — 파일과 태스크가 함께 선 상태
+	 */
+	async calendarProgress() {
+		const { containerEl } = await mountCalendar({
+			showTasks: 'both',
+			// 제목 앞은 상태(긴 값 표본이 폭 상한에 걸리는 자리), 오른쪽은 우선순위 — 둘이 다른 값이라야
+			// 어느 알약이 어느 속성인지 화면에서 갈린다.
+			checkboxProperty: 'note.status',
+			listProperty: 'note.due',
+			inProgressProperty: 'note.status',
+			inProgressValue: '진행중',
+		});
+
+		return serialize(containerEl);
+	},
+
+	/** 표시 3택 가운데 태스크만(1.1 달력-3) — 파일 칩이 사라지고 태스크 줄만 남는다. */
+	async calendarTasksOnly() {
+		const { containerEl } = await mountCalendar({ showTasks: 'tasks' });
+		return serialize(containerEl);
+	},
+
+	/**
+	 * 진행중 막대(1.1 달력-6)를 **두 뷰 나란히**. 같은 규칙·같은 키라 같은 항목이 같은 길이로 서야 하고,
+	 * 늘린 끝은 점선이며 그 자리에 끝단 손잡이가 없다.
+	 */
+	async progressPair() {
+		const stored = { inProgressProperty: 'note.status', inProgressValue: '진행중' };
+		// 세 번째 행만 진행중으로 바꾼다 — 그 행이 **종료가 없는 표본**(점 항목)이라 늘어나는 자리다.
+		const entries = makeEntries().map((entry, index) =>
+			index === 2
+				? Object.assign({}, entry, {
+						getValue: (prop) => (prop === 'note.status' ? text('진행중') : entry.getValue(prop)),
+				  })
+				: entry
+		);
+		// 주 배율로 본다 — 일 배율에서는 오늘까지 늘어난 끝이 화면 밖이라 **점선을 눈으로 못 본다**.
+		const timeline = await mountView(
+			Object.assign({ timelineUnit: 'week' }, TIMELINE_STORED, stored),
+			{ data: entries, properties: TIMELINE_PROPS },
+			'bases-plus-timeline'
+		);
+		const calendar = await mountCalendar(stored, ['file.name']);
+
+		return `<div class="lab">타임라인 — 종료가 없는 진행중 항목이 오늘까지</div><div class="view-content stage">${serialize(timeline.containerEl)}</div>` +
+			`<div class="lab">달력 — 같은 규칙·같은 키</div><div class="view-content stage mod-auto">${serialize(calendar.containerEl)}</div>`;
+	},
+
+	/** 칸반 보드 — 열 넷(빈 열 하나 포함)·카드·열 바닥. 이번 골격의 기준 화면이다. */
+	async kanban() {
+		const { containerEl } = await mountKanban({});
+		return serialize(containerEl);
+	},
+
+	/** 잠긴 화면 — 수식 그룹에 옵션을 안 정했다. 카드가 잠기고 `+` 가 없고 안내 띠가 이유를 말한다(D3). */
+	async kanbanLocked() {
+		const { containerEl } = await mountKanban({}, { property: 'formula.구분', direction: 'ASC' });
+		return serialize(containerEl);
+	},
+
+	/**
+	 * 노트 임베드 — 본문 폭 700px 이다. 열 셋이 넘침 없이 들어가는지(B2), 세로 스크롤을 우리가 만들지
+	 * 않는지(A3) 본다.
+	 */
+	async kanbanEmbed() {
+		const { containerEl } = await mountKanban({});
+
+		return `<div class="lab">노트 임베드 — 본문 폭 700px</div>` +
+			`<div class="block-language-base"><div class="bases-embed" style="width:700px">${serialize(containerEl)}</div></div>`;
+	},
+
 	/** 년·월 선택 창(1차 요청) — 월 12칸과 년 이동이 코어 어휘로 서는지 본다. */
 	async calendarPicker() {
 		const { containerEl } = await mountCalendar({});
@@ -649,6 +1087,47 @@ const MODES = {
 
 		return `<div class="lab">임베드 — 높이 260px</div>` +
 			`<div class="block-language-base"><div class="bases-embed" style="height:260px">${serialize(containerEl)}</div></div>`;
+	},
+
+	/**
+	 * 연관 파일을 편 화면(1.1 타임라인-1 골격). 부모가 아웃링크를 갖고, 그중 하나는 **쿼리에 이미 있는
+	 * 파일**이다 — 중복 허용이 화면에 드러나야 한다.
+	 */
+	async timelineOutlinks() {
+		const { containerEl } = await mountOutlinks();
+		return serialize(containerEl);
+	},
+
+	/**
+	 * **게이트다.** 2026-08-08 취소 사유가 "임베드에서 동작하지 않음" 이었다 — 같은 화면을 노트 임베드
+	 * 껍데기(`.block-language-base`) 안에 넣어 연관 행이 실제로 그려지는지 본다.
+	 *
+	 * 임베드 껍데기가 하는 일이 둘이다: `.bases-view:empty` 를 감추고(뷰가 아무것도 안 넣으면 흔적 없이
+	 * 사라진다) 높이를 내용에 맡긴다(고정 높이 스크롤을 전제한 뷰는 잘린다).
+	 */
+	async timelineOutlinksEmbed() {
+		const { containerEl } = await mountOutlinks();
+		return `<div class="lab">OURS 임베드 — 연관 파일 펼침</div>` +
+			`<div class="block-language-base">${serialize(containerEl)}</div>`;
+	},
+
+	/** 발견 2 재현판 — 그룹 · 행 수동 순서 · 열 넷. 연관 행 격자를 `outlinkGrid` 로 잰다. */
+	async timelineOutlinksGrid() {
+		const { containerEl } = await mountOutlinks(outlinksGridOptions());
+		return serialize(containerEl);
+	},
+
+	/** 같은 표본을 가로로 민 상태 — 여백 열이 비면 그 틈으로 연관 행 자기 트랙이 비친다(캡처의 세로선). */
+	async timelineOutlinksGridScrolled() {
+		const { containerEl } = await mountOutlinks(outlinksGridOptions({ scrollLeft: 900 }));
+		return serialize(containerEl);
+	},
+
+	/** 접힌 상태의 임베드 — 화살표만 서고 연관 행은 없다(기본값 화면). */
+	async timelineOutlinksEmbedCollapsed() {
+		const { containerEl } = await mountOutlinks({ expand: false });
+		return `<div class="lab">OURS 임베드 — 접힘(기본)</div>` +
+			`<div class="block-language-base">${serialize(containerEl)}</div>`;
 	},
 
 	/** 타임라인 기본 화면 — 축 3층 · 기간 막대 둘 · 점 항목 하나 · 오늘 틴트가 한 화면에 선다. */
@@ -778,7 +1257,7 @@ const MODES = {
 		view.onDataUpdated();
 
 		// 둘째 헤딩을 끌고 있는 상태로 둔다 — 드래그 중 고스트의 배경·폭이 이 라운드의 판정 대상이다.
-		const headings = containerEl.findAll('bases-plus-group-heading').filter((el) => !el.hidden);
+		const headings = containerEl.findAll('bases-plus-group-heading').filter((el) => el.style.display !== 'none');
 		if (headings[1]) headings[1].addClass('is-being-dragged');
 
 		return serialize(containerEl);
@@ -883,6 +1362,49 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
+	/**
+	 * **색을 안 켠 기본 막대**(1.1 공통-2). 전·후를 나란히 볼 자리다 — 고치기 전에는 이 화면이
+	 * 강조색 100% 채움이었고("꽉 채우면 답답해"), 지금은 색 지정 막대와 같은 20% 채움 + 왼쪽 띠다.
+	 */
+	async timelineDefault() {
+		const entries = makeEntries();
+		const { containerEl } = await mountView(
+			TIMELINE_STORED,
+			{ data: entries, properties: TIMELINE_PROPS },
+			'bases-plus-timeline'
+		);
+		return serialize(containerEl);
+	},
+
+	/** 기본 색을 직접 고른 상태 — 팔레트에 없는 hex 가 막대·띠에 그대로 온다(1.1 공통-3). */
+	async timelineDefaultPicked() {
+		const entries = makeEntries();
+		const { containerEl } = await mountView(
+			Object.assign({ defaultColor: '#8b5cf6' }, TIMELINE_STORED),
+			{ data: entries, properties: TIMELINE_PROPS },
+			'bases-plus-timeline'
+		);
+		return serialize(containerEl);
+	},
+
+	/**
+	 * 타임라인 막대와 달력 칩을 **한 화면에** 세운다 — 두 뷰가 같은 기본 색을 받았을 때 같은 그림인지는
+	 * 나란히 놓아야만 보인다(1.1 공통-2 의 요구가 "타임라인을 달력과 같게" 였다).
+	 */
+	async colorPair() {
+		const entries = makeEntries();
+		const timeline = await mountView(
+			Object.assign({ defaultColor: 5 }, TIMELINE_STORED),
+			{ data: entries, properties: TIMELINE_PROPS },
+			'bases-plus-timeline'
+		);
+		// **주 보기로는 못 본다** — 표본 항목이 이번 달 4~20 일에 있어 이번 주 칸은 비어 있다(첫 캡처에서 잡혔다).
+		const calendar = await mountCalendar({ defaultColor: 5 }, ['file.name']);
+
+		return `<div class="lab">타임라인 — 기본 색(팔레트 5)</div><div class="view-content stage">${serialize(timeline.containerEl)}</div>` +
+			`<div class="lab">달력 — 같은 기본 색</div><div class="view-content stage mod-auto">${serialize(calendar.containerEl)}</div>`;
+	},
+
 	/** 그룹 + 항목 추가 `+` 가 함께 선 화면. 헤딩 글자가 sticky 인지도 여기서 본다(E1). */
 	async timelineGrouped() {
 		const entries = makeEntries();
@@ -907,6 +1429,33 @@ const MODES = {
 	/** 그래프 — 목업 01 과 같은 구성(시리즈 둘 · x 는 날짜 · 값 없는 구간에서 선이 끊긴다). */
 	async graph() {
 		const { containerEl } = await mountGraph({});
+		return serialize(containerEl);
+	},
+
+	/*
+	 * y 범위 3택(1.1 그래프-1). **표본이 좁아야 뜻이 보인다** — 값이 70~75 인 계열이라야 0 을 강제로
+	 * 포함하던 축이 변화를 얼마나 눌렀는지가 화면에 드러난다(마스터 카드 문면).
+	 */
+	async graphRangeZero() {
+		const { containerEl } = await mountGraph({}, graphNarrow());
+		return serialize(containerEl);
+	},
+
+	async graphRangeData() {
+		const { containerEl } = await mountGraph({ yRange: 'data' }, graphNarrow());
+		return serialize(containerEl);
+	},
+
+	/** 직접 지정 + 범위 밖 값 둘 — 잘린 점·끊긴 선과 안내 띠가 한 화면에 선다. */
+	async graphRangeManual() {
+		const entries = graphNarrow().concat(graphNarrowOutliers());
+		const { containerEl } = await mountGraph({ yRange: 'manual', yMin: '68', yMax: '78' }, entries);
+		return serialize(containerEl);
+	},
+
+	/** 높이를 직접 정한 화면 — 플롯이 그 값으로 서고 눈금이 그만큼 준다(마스터 의견). */
+	async graphSized() {
+		const { containerEl } = await mountGraph({ plotHeight: '120' }, graphNarrow(), 120);
 		return serialize(containerEl);
 	},
 
@@ -1016,9 +1565,12 @@ function nativeMock() {
 /** 로드 순서(app.css → styles.css)를 실제와 같게 둔다 — 같은 명시도의 규칙 다툼이 재현돼야 한다. */
 function buildPage(bodyHtml, opts) {
 	const modalModes = opts.mode === 'modal' || opts.mode === 'valueOrder' || opts.mode === 'timelineColorModal' || opts.mode === 'calendarPicker';
-	const stage = opts.mode === 'compare' || modalModes || opts.mode === 'embed' ? '' :
+	// 층 순서를 보는 모드는 코어처럼 **body 직속**에 붙인다 — 작업 공간 안에 두면 쌓임 맥락이 실물과 달라진다.
+	const bodyLevel = opts.mode === 'modalLayers';
+	// `colorPair` 는 `compare` 처럼 무대를 **자기 안에** 둘 세운다 — 바깥에서 한 번 더 감싸면 이중이 된다.
+	const stage = opts.mode === 'compare' || opts.mode === 'colorPair' || opts.mode === 'progressPair' || modalModes || bodyLevel || opts.mode === 'embed' ? '' :
 		`<div class="view-content stage">${bodyHtml}</div>`;
-	const inner = stage || bodyHtml;
+	const inner = bodyLevel ? '' : stage || bodyHtml;
 
 	return `<!doctype html>
 <html><head><meta charset="utf-8">
@@ -1026,7 +1578,9 @@ function buildPage(bodyHtml, opts) {
 <link rel="stylesheet" href="${path.relative(OUT_DIR, OUR_CSS)}">
 <style>
   html, body { margin: 0; height: 100%; }
-  .stage { width: ${opts.width}; height: ${opts.mode.startsWith('calendar') ? 'auto' : '260px'}; display: flex; flex-direction: column; border: 1px solid #888; }
+  .stage { width: ${opts.width}; height: ${opts.mode.startsWith('calendar') || opts.mode.startsWith('timelineOutlinksGrid') ? 'auto' : '260px'}; display: flex; flex-direction: column; border: 1px solid #888; }
+  /* 한 페이지에 성격이 다른 무대를 둘 세울 때 — 달력은 내용만큼 자라야 칸이 안 잘린다. */
+  .stage.mod-auto { height: auto; }
   .lab { font: 12px system-ui; padding: 4px 8px; color: #666; }
   .block-language-base { width: ${opts.width}; margin: 0 8px 12px; }
   /* 네이티브 목업은 position:absolute 라 부모 높이가 없으면 접힌다 — 무대에서만 높이를 준다. */
@@ -1039,13 +1593,18 @@ function buildPage(bodyHtml, opts) {
     content: ""; display: block; width: var(--icon-size); height: var(--icon-size);
     background: currentColor; opacity: 0.4; border-radius: 2px;
   }
+  /* 편집기 머리띠의 액션 버튼도 같은 이유로 비어 있다 — 코어 아이콘과 같은 크기(--icon-s)로 자리를 잡는다. */
+  .view-action:empty:after {
+    content: ""; display: block; width: var(--icon-s); height: var(--icon-s);
+    background: currentColor; opacity: 0.4; border-radius: 2px;
+  }
   /*
    * 우리가 주입한 svg 는 코어 규칙으로 크기를 얻지만 path 가 없어 아무것도 안 보인다 —
    * 위 filler 와 같은 덩어리로 칠해 네이티브 목업과 나란히 놓았을 때 자리 비교가 성립하게 한다.
    */
   svg.svg-icon:empty { background: currentColor; opacity: 0.4; border-radius: 2px; }
   .mock-close-icon:after { content: "✕"; font-size: 14px; line-height: var(--icon-m); }
-  #probe { display: none; }
+  #probe, #measure { display: none; }
   /* 순서 모드 손잡이는 평시 opacity 0 이다 — 헤드리스에서 호버를 못 만드니 강제로 드러낸다. */
   .sim .bases-plus-order-handle > svg { opacity: 1; }
   /*
@@ -1060,6 +1619,9 @@ function buildPage(bodyHtml, opts) {
   .sim .bases-plus-group-heading.is-collapsible { background-color: var(--bases-table-header-background-hover); }
   /* 드롭 표시자는 실제 드래그 중에만 켜진다 — 첫 행 아래 경계에 세워 두께·색을 본다. */
   .sim .bases-plus-drop-indicator { display: block; top: 60px; }
+  /* 알약 사이(표-3·표-8)와 열 사이(표-5)의 표시자는 세로 막대다 — 자리를 강제해 모양을 본다. */
+  .sim .bases-plus-chip-drop { display: block; left: 150px; }
+  .sim .bases-plus-column-drop { display: block; left: 221px; }
   /* 헤드리스에선 실제 hover·focus 를 못 만든다 — 같은 선언을 강제로 입혀 대비를 본다. */
   .sim .bases-plus-rows .bases-plus-row:nth-child(2) { background-color: var(--background-modifier-hover); }
   .sim .bases-plus-rows .bases-plus-row:nth-child(3) { outline: var(--border-width) solid var(--interactive-accent); outline-offset: calc(var(--border-width) * -1); }
@@ -1072,8 +1634,8 @@ function buildPage(bodyHtml, opts) {
   .sim .bases-plus-row:nth-child(1) .bases-plus-cell:nth-child(2) { background-color: var(--background-modifier-hover); }
   /* 커서 검증 — 헤드리스는 :hover 를 못 만든다. 우리 규칙에서 :hover 만 뗀 같은 선언을 걸어 승패를 본다. */
   .sim .bases-plus-cell.is-typing:not(.is-editing) { cursor: text; }
-  /* 빈 날짜 플레이스홀더의 호버 노출 — 네이티브처럼 평시 opacity:0, 호버에서 1 이다(8차 2번). */
-  .sim .bases-plus-row:nth-child(2) .bases-plus-empty-date { opacity: 1; }
+  /* 빈 날짜 칸의 호버 노출 — 네이티브처럼 평시 opacity:0, 호버에서 1 이다(8차 2번 · 표-1 이후 살아 있는 입력). */
+  .sim .bases-plus-row:nth-child(2) .bases-plus-date-input.is-empty { opacity: 1; }
   /* 달력의 추가 버튼도 호버 전용이다 — 날짜 옆 자리와 크기를 보려면 드러내야 한다(1차 19번). */
   .sim .bases-plus-cal-add { opacity: 1; }
   /* 같은 항목의 조각 하이라이트는 pointerenter 로만 켜진다 — 첫 항목에 강제로 걸어 대비를 본다. */
@@ -1084,12 +1646,15 @@ function buildPage(bodyHtml, opts) {
    */
   .sim .bases-plus-graph-dot:nth-child(2) { --bases-plus-graph-dot-radius: 5px; z-index: 1; }
 </style></head>
-<body class="${opts.dark ? 'theme-dark' : 'theme-light'} mod-macos is-focused${opts.sim ? ' sim' : ''}">
+<body class="${opts.dark ? 'theme-dark' : 'theme-light'} mod-macos is-focused show-view-header${opts.sim ? ' sim' : ''}">
 <div class="app-container"><div class="workspace"><div class="workspace-leaf">
 <div class="workspace-leaf-content" data-type="${opts.mode === 'embed' ? 'markdown' : 'bases'}">${inner}</div>
 </div></div></div>
+${bodyLevel ? bodyHtml : ''}
 <pre id="probe"></pre>
+<pre id="measure"></pre>
 <script>${PROBE_SCRIPT}</script>
+<script>${MEASURE_SCRIPT}</script>
 </body></html>`;
 }
 
@@ -1192,8 +1757,37 @@ const PROBE_SCRIPT = `
     }
   }
 
-  // 빈 날짜 플레이스홀더 — 평시에는 숨고(opacity 0) 셀 안에 머물러야 한다.
-  const emptyDate = document.querySelector('.bases-plus-empty-date');
+  /*
+   * 날짜 칸 — **잠긴 입력은 코어가 반투명으로 칠한다**(app.css:8258 \`input[type='date']:disabled\`).
+   * 마스터가 본 "값이 있는데도 흐린 날짜" 가 그것이라 opacity 를 대조군(텍스트 칸)과 나란히 잰다.
+   * color 로는 절대 안 잡힌다 — 두 경우가 같은 rgb(34,34,34) 이고 차이는 투명도뿐이다(표-1 추가 조사 3-5).
+   */
+  const dateCells = Array.from(document.querySelectorAll('.bases-plus-cell[data-property$="due"]'));
+  if (dateCells.length) {
+    const box = (el) => { const r = el.getBoundingClientRect(); return [Math.round(r.width), Math.round(r.height)]; };
+    const textCell = document.querySelector('.bases-plus-cell[data-property$="status"]');
+    const input = dateCells[0].querySelector('input');
+    result.dateCell = {
+      // 값 요소가 아니라 **글자를 실제로 그리는 요소**를 잰다 — 한 겹 위를 재면 늘 1 이 나온다.
+      opacity: input ? getComputedStyle(input).opacity : 'MISSING',
+      color: input ? getComputedStyle(input).color : null,
+      cursor: input ? getComputedStyle(input).cursor : null,
+      pointerEvents: input ? getComputedStyle(input).pointerEvents : null,
+      disabled: input ? input.disabled : null,
+      classes: input ? input.className : null,
+      minHeight: input ? getComputedStyle(input).minHeight : null,
+      fontSize: input ? getComputedStyle(input).fontSize : null,
+      inputBox: input ? box(input) : null,
+      cellBox: box(dateCells[0]),
+      rowHeight: Math.round(document.querySelector('.bases-plus-row').getBoundingClientRect().height),
+      // 대조군 — 같은 행의 텍스트 칸. 여기와 값이 갈리면 그 차이가 화면의 흐림이다.
+      대조군_텍스트칸opacity: textCell ? getComputedStyle(textCell.querySelector('.bases-plus-value')).opacity : null,
+      대조군_텍스트칸color: textCell ? getComputedStyle(textCell.querySelector('.bases-plus-value')).color : null,
+    };
+  }
+
+  // 빈 날짜 칸 — 평시에는 숨고(opacity 0) 셀 안에 머물러야 한다. 살아 있는 입력이라 잠기지 않는다(표-1).
+  const emptyDate = document.querySelector('.bases-plus-date-input.is-empty');
   if (emptyDate) {
     const cell = emptyDate.closest('.bases-plus-cell').getBoundingClientRect();
     const box = emptyDate.getBoundingClientRect();
@@ -1201,6 +1795,9 @@ const PROBE_SCRIPT = `
       opacity: getComputedStyle(emptyDate).opacity,
       disabled: emptyDate.disabled,
       withinCell: box.left >= cell.left - 0.5 && box.right <= cell.right + 0.5,
+      // 행 높이를 밀지 않는가 — 코어 .metadata-input-text 의 min-height 는 행 높이와 같은 30px 이다.
+      minHeight: getComputedStyle(emptyDate).minHeight,
+      cellHeight: Math.round(cell.height),
     };
   }
 
@@ -1460,6 +2057,95 @@ const PROBE_SCRIPT = `
       headerChildren: headerEl ? Array.from(headerEl.children).map((e) => e.className) : null,
     };
   }
+
+  // ── 노트 모달(0828 개정) — 편집기 머리띠를 그대로 쓰는 구조가 실제로 서는지 computed 로 본다.
+  const noteModalEl = document.querySelector('.bases-plus-note-modal');
+  if (noteModalEl) {
+    const round = (n) => Math.round(n * 100) / 100;
+    const modal = noteModalEl.getBoundingClientRect();
+    const header = noteModalEl.querySelector('.view-header');
+    const close = noteModalEl.querySelector('.modal-header-button, .modal-close-button');
+    const btn = close.getBoundingClientRect();
+    const acts = Array.from(noteModalEl.querySelectorAll('.view-action'));
+    const boxes = acts.map((e) => e.getBoundingClientRect());
+    const last = boxes[boxes.length - 1];
+    const contentEl = noteModalEl.querySelector('.modal-content');
+    const noticeEl = noteModalEl.querySelector('.bases-plus-modal-notice');
+    const headerStyle = getComputedStyle(header);
+
+    // **설정 하나로 이 줄이 통째로 꺼진다**(app.css:4314). 우리 규칙이 그것을 이기는지 실제로 껐다 켜 본다.
+    const body = document.body;
+    const hadClass = body.classList.contains('show-view-header');
+    body.classList.remove('show-view-header');
+    const displayWhenSettingOff = getComputedStyle(header).display;
+    if (hadClass) body.classList.add('show-view-header');
+
+    result.noteModal = {
+      headerDisplay: headerStyle.display,
+      headerDisplayWhenSettingOff: displayWhenSettingOff,
+      headerHeight: Math.round(header.getBoundingClientRect().height),
+      headerPadEnd: headerStyle.paddingInlineEnd,
+      // 모달 맨 위에서 머리띠까지의 거리. 0 이어야 닫기 X 와 같은 줄에 선다.
+      headerTop: round(header.getBoundingClientRect().top - modal.top),
+      // 우리 머리띠는 없어야 한다 — 남아 있으면 머리가 두 줄이 된다.
+      ourHeaderGone: noteModalEl.querySelector('.bases-plus-modal-header') === null,
+      coreTitleHidden: getComputedStyle(noteModalEl.querySelector('.modal-header')).display === 'none',
+      closeBox: { w: Math.round(btn.width), h: Math.round(btn.height), top: round(btn.top - modal.top), insetEnd: round(modal.right - btn.right) },
+      closeCenterY: round(btn.top + btn.height / 2 - modal.top),
+      actions: acts.map((e) => e.getAttribute('aria-label')),
+      actionCenterY: last ? round(last.top + last.height / 2 - modal.top) : null,
+      // 닫기 X 는 절대 배치라 여백을 안 주면 마지막 액션 위에 겹쳐 앉는다.
+      actionsOverlapClose: boxes.some((a) => a.right > btn.left && a.left < btn.right && a.bottom > btn.top && a.top < btn.bottom),
+      lastActionToCloseGap: last ? round(btn.left - last.right) : null,
+      // 안내 띠는 편집기 아래여야 한다 — 위에 두면 X 가 그 글자 위에 앉는다.
+      notice: noticeEl ? { isLastChild: contentEl.lastElementChild === noticeEl, top: round(noticeEl.getBoundingClientRect().top - modal.top) } : null,
+      contentChildren: Array.from(contentEl.children).map((e) => e.className),
+    };
+  }
+
+  // ── 모달 안에서 연 층(모달-1 후속) — 코어가 body 직속에 붙이는 층이 우리 모달 **위에** 서는가.
+  // 판정은 computed z-index 가 아니라 **그 자리의 맨 위 요소**(elementFromPoint)다. 같은 z-index 끼리는
+  // DOM 순서가 승패를 가르므로 숫자만 봐서는 누가 위인지 모른다.
+  const layerEls = Array.from(document.querySelectorAll('body > [data-layer]'));
+  if (layerEls.length) {
+    const noteContainer = document.querySelector('.bases-plus-note-modal').closest('.modal-container');
+    const laterModal = document.querySelector('body > [data-layer="laterModal"]');
+    const others = layerEls.filter((el) => el !== laterModal);
+    // 툴팁은 코어가 pointer-events:none 으로 둔다 — 칠하는 순서는 그 속성과 무관하니 잴 때만 맞힌다.
+    others.forEach((el) => { el.style.pointerEvents = 'auto'; });
+    const ownerAt = (el) => {
+      const r = el.getBoundingClientRect();
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+      const owner = hit && hit.closest('body > *');
+      if (!owner) return null;
+      return owner === noteContainer ? 'noteModal' : owner.getAttribute('data-layer') || owner.className;
+    };
+    const read = () => {
+      const out = {};
+      others.forEach((el) => { out[el.getAttribute('data-layer')] = { zIndex: getComputedStyle(el).zIndex, topmost: ownerAt(el) }; });
+      return out;
+    };
+
+    laterModal.style.display = 'none';
+    const asIs = read();
+    // 대조군 — 우리 표식을 떼면 결함이 다시 보여야 한다. 안 보이면 이 측정이 헛도는 것이다.
+    const marks = Array.from(noteContainer.classList).filter((c) => c.indexOf('bases-plus') === 0);
+    marks.forEach((c) => noteContainer.classList.remove(c));
+    const withoutMark = read();
+    marks.forEach((c) => noteContainer.classList.add(c));
+    // 나중에 열린 모달은 그 위의 층을 전부 덮어야 한다 — 우리 층을 모달보다 한 단 **높이** 세우면 여기서 깨진다.
+    laterModal.style.display = '';
+    const underLaterModal = {};
+    others.forEach((el) => { underLaterModal[el.getAttribute('data-layer')] = ownerAt(el); });
+
+    result.modalLayers = {
+      containerClass: noteContainer.className,
+      noteModalZIndex: getComputedStyle(noteContainer).zIndex,
+      asIs,
+      withoutMark,
+      underLaterModal,
+    };
+  }
   // ── 타임라인 검수(명세 J1) — 두 판이 한 줄인지·머리가 한 y 에서 끝나는지·이름 자리를 computed 로 본다.
   const tlEl = document.querySelector('.bases-plus-timeline');
   if (tlEl) {
@@ -1587,6 +2273,124 @@ const PROBE_SCRIPT = `
       countSize: css('.bases-plus-group-count', ['font-size']),
       // 격자는 요소가 아니라 배경이다 — 선언이 살아 있는지 computed 로만 확인된다.
       trackGrid: css('.bases-plus-tl-track', ['background-image']),
+      /*
+       * 연관 파일 게이트(1.1 타임라인-1). 2026-08-08 취소 사유가 "임베드에서 동작하지 않음" 이라
+       * **임베드 안에서 줄이 실제로 그려졌는지**를 눈이 아니라 수치로 남긴다.
+       *   - inEmbed: 이 화면이 노트 임베드 껍데기 안인가
+       *   - rows: 보이는 연관 행 수. 임베드 껍데기는 빈 뷰를 감추므로 0 이면 게이트 실패다
+       *   - indent: 부모 이름과 연관 이름의 x 차이(들여쓰기가 부속물임을 말한다)
+       *   - linkStyled: 이름이 코어 링크로 칠해졌는가(markdown-rendered 밖이면 평문이 된다)
+       */
+      outlinks: (function () {
+        const linkedEls = Array.from(document.querySelectorAll('.bases-plus-tl-row.is-linked'));
+        const parentEl = document.querySelector('.bases-plus-tl-row:not(.is-linked) .bases-plus-value');
+        const firstName = linkedEls.length ? linkedEls[0].querySelector('.bases-plus-value') : null;
+        const anchor = firstName ? firstName.querySelector('.internal-link') : null;
+        const shown = linkedEls.filter((el) => el.getBoundingClientRect().height > 0);
+        return {
+          inEmbed: !!document.querySelector('.block-language-base .bases-plus-tl-row'),
+          rows: linkedEls.length,
+          drawn: shown.length,
+          height: shown.length ? Math.round(shown[0].getBoundingClientRect().height) : 0,
+          indent: firstName && parentEl
+            ? Math.round(firstName.getBoundingClientRect().left - parentEl.getBoundingClientRect().left)
+            : null,
+          linkStyled: anchor ? getComputedStyle(anchor).color : null,
+          parentLinkColor: parentEl && parentEl.querySelector('.internal-link')
+            ? getComputedStyle(parentEl.querySelector('.internal-link')).color
+            : null,
+          bars: linkedEls.filter((el) => {
+            const bar = el.querySelector('.bases-plus-tl-bar');
+            return bar && bar.getBoundingClientRect().width > 0;
+          }).length,
+          ids: linkedEls.map((el) => el.getAttribute('data-linked-id')),
+          padStart: linkedEls.length ? getComputedStyle(linkedEls[0].querySelector('.bases-plus-cell')).paddingInlineStart : null,
+          parentPadStart: parentEl ? getComputedStyle(parentEl.parentElement).paddingInlineStart : null,
+        };
+      })(),
+      /*
+       * 연관 행이 **윗줄과 같은 격자**에 서는가(마스터 1.1 확인 발견 2). 보이는 연관 행마다 바로 위의 쿼리 행과
+       * 나란히 놓고 x 를 잰다 — 차이가 전부 0 이어야 한다.
+       *   - trackDelta·labelDelta: 트랙·왼쪽 판의 왼쪽 끝 차이(여백 열이 비면 트랙이 그만큼 왼쪽으로 밀린다)
+       *   - cellEdges: 보이는 칸의 왼쪽 끝들. 개수와 자리가 윗줄과 같아야 칸 경계선이 한 줄로 이어진다
+       *   - gutterFilled: 여백 열 자리를 손잡이나 자리채움이 덮는가(안 덮으면 그 틈으로 자기 트랙이 비친다)
+       *   - gutterHit: 여백 열 가운데 점에 실제로 무엇이 그려지는가 — 트랙이면 캡처의 그 세로선이다
+       */
+      outlinkGrid: (function () {
+        const root = document.querySelector('.bases-plus-view');
+        const gutter = root ? parseFloat(getComputedStyle(root).getPropertyValue('--bases-plus-order-gutter')) || 0 : 0;
+        const shown = (el) => el.getBoundingClientRect().height > 0;
+        const left = (el) => (el ? Math.round(el.getBoundingClientRect().left) : null);
+        const edges = (rowEl) => Array.from(rowEl.querySelectorAll('.bases-plus-tl-label > .bases-plus-cell'))
+          .filter(shown)
+          .map((el) => left(el));
+        const filled = (rowEl) => {
+          const handle = rowEl.querySelector(':scope > .bases-plus-order-handle');
+          if (handle && shown(handle) && Math.round(handle.getBoundingClientRect().width) === gutter) return 'handle';
+          const before = getComputedStyle(rowEl, '::before');
+          if (before.content !== 'none' && Math.round(parseFloat(before.width)) === gutter) return 'placeholder';
+          return gutter === 0 ? 'no-gutter' : 'EMPTY';
+        };
+        const tl = document.querySelector('.bases-plus-timeline');
+        const pairs = Array.from(document.querySelectorAll('.bases-plus-tl-row.is-linked')).filter(shown).map((linkedEl) => {
+          let parentEl = linkedEl.previousElementSibling;
+          while (parentEl && (parentEl.classList.contains('is-linked') || !parentEl.classList.contains('bases-plus-row') || !shown(parentEl))) {
+            parentEl = parentEl.previousElementSibling;
+          }
+          const box = linkedEl.getBoundingClientRect();
+          const hit = tl ? document.elementFromPoint(tl.getBoundingClientRect().left + gutter / 2, box.top + box.height / 2) : null;
+          const parentEdges = parentEl ? edges(parentEl) : [];
+          const linkedEdges = edges(linkedEl);
+          return {
+            id: (linkedEl.getAttribute('data-linked-id') || '').split(String.fromCharCode(10)).pop(),
+            trackDelta: parentEl ? left(linkedEl.querySelector('.bases-plus-tl-track')) - left(parentEl.querySelector('.bases-plus-tl-track')) : null,
+            labelDelta: parentEl ? left(linkedEl.querySelector('.bases-plus-tl-label')) - left(parentEl.querySelector('.bases-plus-tl-label')) : null,
+            cells: linkedEdges.length + '/' + parentEdges.length,
+            cellEdgesEqual: linkedEdges.length === parentEdges.length && linkedEdges.every((x, i) => x === parentEdges[i]),
+            cellEdges: linkedEdges,
+            parentEdges: parentEdges,
+            gutterFilled: filled(linkedEl),
+            parentGutterFilled: parentEl ? filled(parentEl) : null,
+            gutterHit: hit ? hit.className : null,
+          };
+        });
+        return {
+          gutter: gutter,
+          scrollLeft: tl ? tl.scrollLeft : null,
+          rows: pairs.length,
+          aligned: pairs.length > 0 && pairs.every((p) => p.trackDelta === 0 && p.labelDelta === 0 && p.cellEdgesEqual && p.gutterFilled !== 'EMPTY'),
+          pairs: pairs,
+        };
+      })(),
+      /*
+       * 주말 띠·주 경계선(1.1 타임라인-3). 같은 선언 안에 격자와 함께 들어 있어 **하나가 무효면 셋이
+       * 같이 죽는다** — 층 수와 자리·크기까지 재서 셋이 다 살아 있는지 본다. 색은 눈으로는 거의 안
+       * 보일 만큼 옅어(달력과 같은 토큰) computed 로만 판정된다.
+       */
+      trackBands: (function () {
+        const el = document.querySelector('.bases-plus-tl-track');
+        const scroll = document.querySelector('.bases-plus-timeline');
+        if (!el || !scroll) return null;
+        const s = getComputedStyle(el);
+        const v = (name) => getComputedStyle(scroll).getPropertyValue(name).trim();
+        return {
+          on: scroll.classList.contains('is-week-bands'),
+          /*
+           * 층 수는 gradient 라는 낱말을 세어 얻는다 — 정규식으로 쉼표를 가르려 하면 템플릿 리터럴이
+           * 역슬래시를 먹어 다른 정규식이 된다. 이 안에서는 역슬래시도 백틱도 쓰지 않는다.
+           */
+          layers: s.backgroundImage.split('gradient(').length - 1,
+          size: s.backgroundSize,
+          position: s.backgroundPosition,
+          weekend: v('--bases-plus-tl-weekend'),
+          weekLine: v('--bases-plus-tl-week-line'),
+          weekendLeft: v('--bases-plus-tl-weekend-left'),
+          weekLeft: v('--bases-plus-tl-week-left'),
+          // 배경과 띠의 실제 대비 — 토큰이 같아도 뷰가 다르면 읽히는 정도가 다르다.
+          rowBackground: getComputedStyle(el).backgroundColor,
+          viewBackground: getComputedStyle(document.querySelector('.bases-plus-view') || el).backgroundColor,
+        };
+      })(),
       // 그룹 수동 순서 — 헤딩 손잡이가 띠 안에서 어디에 서고, 띠가 내용 폭을 다 덮는지(2차 요청).
       groupOrder: (function () {
         const headings = Array.from(document.querySelectorAll('.bases-plus-group-heading'));
@@ -1740,11 +2544,37 @@ const PROBE_SCRIPT = `
     };
     measureScroll();
   }
-  // 색 대화상자 스와치 — 팔레트 변수가 모달 안에서도 풀리는지(1차 21번).
-  const swatches = document.querySelectorAll('.bases-plus-bar-color-swatch');
+  /*
+   * 색 대화상자 — 팔레트 변수가 모달 안에서도 풀리는지(1차 21번)와, 2026-08-28 에 더한 것들(1.1 묶음 3).
+   * 여기서 재는 셋은 전부 "선언은 썼는데 화면에서만 죽는" 계열이라 눈으로는 판정이 안 된다.
+   *   - 아홉째 스와치 — 회색 자리가 값을 찾았는가(못 찾으면 빈 네모다)
+   *   - 색 선택기 — 코어 --swatch-* 변수를 우리 값으로 덮는 것이 실제로 먹었는가
+   *   - 구분선 — 아직 색을 안 고른 검정 칸이 "열째 색" 으로 읽히지 않게 하는 그 선
+   * (이 안은 템플릿 리터럴이라 주석에도 백틱을 쓰지 않는다 — 문자열이 그 자리에서 끊긴다.)
+   */
+  const colorRowEl = document.querySelector('.bases-plus-bar-color-list .bases-plus-bar-color-item');
+  const swatches = colorRowEl ? colorRowEl.querySelectorAll('.bases-plus-bar-color-swatch') : [];
   if (swatches.length) {
-    result.swatches = Array.from(swatches).slice(0, 8).map((el) => getComputedStyle(el).backgroundColor);
+    const customEl = colorRowEl.querySelector('.bases-plus-bar-color-custom');
+    const pickerEl = customEl ? customEl.querySelector('input[type=color]') : null;
+    const widthOf = (el) => (el ? Math.round(el.getBoundingClientRect().width) : null);
+    result.swatches = Array.from(swatches).map((el) => getComputedStyle(el).backgroundColor);
     result.swatchPainted = result.swatches.every((c) => c !== 'rgba(0, 0, 0, 0)' && c !== 'transparent');
+    result.colorModal = {
+      기본색줄: !!document.querySelector('.bases-plus-bar-color-default'),
+      값줄스와치수: swatches.length,
+      스와치폭: widthOf(swatches[0]),
+      선택기: pickerEl
+        ? {
+            폭: widthOf(pickerEl),
+            높이: Math.round(pickerEl.getBoundingClientRect().height),
+            swatchShadow: getComputedStyle(pickerEl).getPropertyValue('--swatch-shadow').trim(),
+            swatchWidth: getComputedStyle(pickerEl).getPropertyValue('--swatch-width').trim(),
+            구분선: getComputedStyle(customEl).borderInlineStartWidth,
+            여백: getComputedStyle(customEl).marginInlineStart,
+          }
+        : null,
+    };
   }
   // ── 달력 검수(명세 H + 마스터 1차 반영) — 그리드는 **주 단위**라 측정도 주에서 출발한다.
   const calEl = document.querySelector('.bases-plus-calendar');
@@ -1873,6 +2703,42 @@ const PROBE_SCRIPT = `
           }
         : null,
       head: Object.assign(css('.bases-plus-cal-head', ['position', 'top', 'height', 'background-color']), { box: boxOfEl(document.querySelector('.bases-plus-cal-head')) }),
+      /*
+       * 머리 한 줄이 **좁은 폭에서 감기는지**(1.1 달력-7). 년월과 이동 버튼이 오른쪽으로 오면서 그 묶음이
+       * 넷이 됐다 — 컨트롤들의 세로 자리가 하나라도 다르면 줄이 넘어간 것이고 wrapped 가 그 판정이다.
+       * 가로 넘침은 위 overflowX(documentElement 기준)가 함께 답한다.
+       * (이 자리는 템플릿 리터럴 안이라 주석에도 백틱을 쓰지 않는다 — 문자열이 그 자리에서 끊긴다.)
+       */
+      headRow: (function () {
+        const items = ['.bases-plus-cal-period', '.bases-plus-cal-nav', '.bases-plus-cal-tool', '.bases-plus-cal-modes']
+          .map((sel) => document.querySelector(sel))
+          .filter((el) => el && getComputedStyle(el).display !== 'none');
+        if (items.length === 0) return null;
+        // 높이가 제각각이라 top 으로는 못 잰다 — 한 줄인지는 **세로 중심**이 말한다.
+        const centers = items.map((el) => Math.round(el.getBoundingClientRect().top + el.getBoundingClientRect().height / 2));
+        const toolsEl = document.querySelector('.bases-plus-cal-tools');
+        const headEl = document.querySelector('.bases-plus-cal-head');
+        const tools = toolsEl.getBoundingClientRect();
+        const head = headEl.getBoundingClientRect();
+        return {
+          count: items.length,
+          centers,
+          wrapped: Math.max.apply(null, centers) - Math.min.apply(null, centers) > 2,
+          headHeight: Math.round(head.height),
+          toolsWidth: Math.round(tools.width),
+          headWidth: Math.round(head.width),
+          // 컨트롤이 상자를 넘겼는가 — 머리는 높이가 고정이라 감기는 대신 넘친다.
+          toolsOverflow: toolsEl.scrollWidth - toolsEl.clientWidth,
+          headOverflow: headEl.scrollWidth - headEl.clientWidth,
+          /*
+           * 가로 넘침은 **documentElement.clientWidth 기준**이다 — innerWidth 로 재면 헤드리스 스크롤바
+           * 15px 이 포함돼 그만큼의 넘침을 통과로 오판한다.
+           */
+          docOverflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+          // 왼쪽으로 삐져나왔는가(머리 안쪽 여백 기준). 음수면 그만큼 밖이다.
+          leftGap: Math.round(tools.left - head.left),
+        };
+      })(),
       // 기간 이름은 **누를 수 있는 것**이다(년·월 선택) — 버튼인데 글자가 가운데로 가지 않았는지 본다.
       period: (function () {
         const el = document.querySelector('.bases-plus-cal-period');
@@ -1907,9 +2773,38 @@ const PROBE_SCRIPT = `
       // 칩 안 조작 골격(1차 요청 ⑩).
       controls: {
         checkbox: pick(shown('.bases-plus-cal-check-box')) ? pick(shown('.bases-plus-cal-check-box')).textContent : null,
-        pill: pick(shown('.bases-plus-cal-item-pill'))
-          ? { text: pick(shown('.bases-plus-cal-item-pill')).textContent, background: getComputedStyle(pick(shown('.bases-plus-cal-item-pill'))).backgroundColor }
-          : null,
+        /*
+         * 값 알약(달력-4). 알약이 \`<button>\` 이라 코어가 \`display: inline-flex; justify-content: center\` 를
+         * 주는데, 그러면 글자가 **익명 flex 항목**이 되어 \`text-overflow: ellipsis\` 가 아무 일도 하지 않고
+         * 가운데로 몰린다(0828 추가 조사 실측). 고친 뒤 기대값은 \`display: block\` · \`textAlign: start\` 다.
+         */
+        pill: (function () {
+          const measure = (el) => {
+            if (!el) return null;
+            const cs = getComputedStyle(el);
+            return {
+              text: el.textContent,
+              background: cs.backgroundColor,
+              display: cs.display,
+              textAlign: cs.textAlign,
+              // 말줄임이 실제로 걸렸는지 — 넘치는데 잘리지 않으면 글자가 그냥 잘려 나간 것이다.
+              clipped: el.scrollWidth > el.clientWidth + 1,
+              scrollWidth: el.scrollWidth,
+              clientWidth: el.clientWidth,
+              maxWidth: cs.maxWidth,
+            };
+          };
+          const all = shown('.bases-plus-cal-item-pill');
+          const first = measure(pick(all));
+          if (!first) return null;
+          /*
+           * 첫 알약은 짧은 표본이라 \`clipped\` 가 늘 false 다. 말줄임이 실제로 걸리는지는 **가장 긴 알약**
+           * (표본 \`검토 대기 — 2차 확인 필요\`, 11일 칸)에서만 드러나므로 그것을 따로 낸다.
+           */
+          const longest = all.reduce((best, el) => (best && best.scrollWidth >= el.scrollWidth ? best : el), null);
+          first.가장긴알약 = longest === pick(all) ? '(첫 알약과 같다)' : measure(longest);
+          return first;
+        })(),
       },
       // 2차 8번 — 기본 칩은 배경이 거의 없어야 한다. 색을 켜면 타임라인 산식(20% 채움 + 3px 띠)이다.
       chipPaint: (function () {
@@ -2065,6 +2960,101 @@ const PROBE_SCRIPT = `
         clipped: document.querySelector('.bases-plus-view').getBoundingClientRect().height > embedEl.getBoundingClientRect().height + 1,
       };
     }
+  }
+
+  // ── 칸반 (1.1 신규-1) — 디자인 I1 의 기대값을 computed 로 되읽는다 ──────────────────
+  if (document.querySelector('.bases-plus-kb-board')) {
+    const columns = Array.from(document.querySelectorAll('.bases-plus-kb-column'));
+    const board = document.querySelector('.bases-plus-kb-board').getBoundingClientRect();
+    const firstCard = document.querySelector('.bases-plus-kb-card');
+    const cardBox = firstCard ? firstCard.getBoundingClientRect() : null;
+    const head = document.querySelector('.bases-plus-kb-colhead');
+    const title = document.querySelector('.bases-plus-kb-card-title');
+    const emptyCards = columns
+      .map((el) => el.querySelector('.bases-plus-kb-cards'))
+      .filter((el) => el && el.querySelectorAll('.bases-plus-kb-card').length === 0)[0];
+
+    result.kanban = {
+      columnCount: columns.length,
+      // 열 폭은 전부 같아야 한다 — 화면에 맞춰 늘리면 같은 카드가 화면마다 다른 모습이 된다(B2).
+      columnWidths: columns.map((el) => Math.round(el.getBoundingClientRect().width)),
+      head: head
+        ? {
+            height: Math.round(head.getBoundingClientRect().height),
+            position: getComputedStyle(head).position,
+            top: getComputedStyle(head).top,
+            // 값·개수의 잉크가 열 왼쪽에서 8px 에 선다(A2).
+            valueLeft: Math.round(
+              head.querySelector('.bases-plus-group-value').getBoundingClientRect().left -
+                head.getBoundingClientRect().left
+            ),
+            countGap: (function () {
+              const value = head.querySelector('.bases-plus-group-value').getBoundingClientRect();
+              const count = head.querySelector('.bases-plus-group-count').getBoundingClientRect();
+              return Math.round(count.left - value.right);
+            })(),
+            addShown: getComputedStyle(head.querySelector('.bases-plus-group-add')).opacity,
+          }
+        : null,
+      card: cardBox
+        ? {
+            radius: getComputedStyle(firstCard).borderTopLeftRadius,
+            padding: getComputedStyle(firstCard).paddingTop,
+            // 테두리가 border 가 아니라 box-shadow 다(C1) — 네이티브 카드 뷰와 같은 토큰이다.
+            border: getComputedStyle(firstCard).borderTopWidth,
+            shadow: getComputedStyle(firstCard).boxShadow !== 'none',
+            cursor: getComputedStyle(firstCard).cursor,
+            // 카드 안 잉크 축 — 체크박스가 없을 때 제목과 속성 이름이 둘 다 카드에서 8px 이다.
+            titleLeft: Math.round(title.getBoundingClientRect().left - cardBox.left),
+            propLeft: (function () {
+              const name = firstCard.querySelector('.bases-plus-cal-prop-name');
+              return name ? Math.round(name.getBoundingClientRect().left - cardBox.left) : null;
+            })(),
+            titleSize: getComputedStyle(title).fontSize,
+            titleClamp: getComputedStyle(title).webkitLineClamp,
+            // 값 알약은 카드마다 오른쪽 끝이 같은 x 다(C2).
+            pillRight: (function () {
+              const rights = Array.from(document.querySelectorAll('.bases-plus-kb-card'))
+                .map((el) => el.querySelector('.bases-plus-cal-item-pill'))
+                .filter((el) => el && getComputedStyle(el).display !== 'none')
+                .map((el) => Math.round(el.getBoundingClientRect().right - el.closest('.bases-plus-kb-card').getBoundingClientRect().right));
+              return rights.length ? Array.from(new Set(rights)) : null;
+            })(),
+          }
+        : null,
+      cardGap: (function () {
+        const cards = Array.from(document.querySelectorAll('.bases-plus-kb-cards')).map((el) =>
+          Array.from(el.querySelectorAll('.bases-plus-kb-card'))
+        );
+        for (const list of cards) {
+          if (list.length < 2) continue;
+          return Math.round(list[1].getBoundingClientRect().top - list[0].getBoundingClientRect().bottom);
+        }
+        return null;
+      })(),
+      /* 빈 열도 카드 한 장 높이의 자리를 남긴다 — 문구는 넣지 않는다(B3). */
+      emptyColumn: emptyCards
+        ? { height: Math.round(emptyCards.getBoundingClientRect().height), children: emptyCards.children.length }
+        : null,
+      locked: {
+        notice: (function () {
+          const el = document.querySelector('.bases-plus-notice');
+          return el && getComputedStyle(el).display !== 'none' ? el.textContent : null;
+        })(),
+        cardCursor: firstCard ? getComputedStyle(firstCard).cursor : null,
+        addShown: Array.from(document.querySelectorAll('.bases-plus-group-add')).filter(
+          (el) => getComputedStyle(el).display !== 'none'
+        ).length,
+      },
+      /* 가로 넘침은 documentElement.clientWidth 기준이다 — innerWidth 는 헤드리스 스크롤바를 포함한다. */
+      docOverflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      boardWidth: Math.round(board.width),
+      /* 뷰 안에 세로 스크롤을 만들지 않는다(A3) — 임베드가 통째로 잘린다. */
+      viewScrollY: (function () {
+        const el = document.querySelector('.bases-plus-view');
+        return el.scrollHeight - el.clientHeight;
+      })(),
+    };
   }
 
   // ── 그래프 (4단계) — H 검수 기준을 computed 값으로 되읽는다 ────────────────────────
@@ -2230,7 +3220,198 @@ const PROBE_SCRIPT = `
     };
   }
 
+  /*
+   * **표-7 의 원인을 브라우저에서 직접 잰다** — 알약 칸의 입력에 포커스를 주면 브라우저가 그 입력을 보이게
+   * 하려고 컨테이너를 오른쪽으로 스크롤한다. 그러면 알약이 왼쪽으로 밀려 **x 가 커서 밑에서 사라지고**
+   * mouseup 이 다른 요소에서 나 click 이 성립하지 않는다. 한 번에 안 지워지던 것이 이것이다.
+   *
+   * 재고 나서 스크롤·포커스를 되돌린다. 이 값은 **넘치는 칸에서만** 0 이 아니다 — 그래서 두 경우를 다 낸다.
+   *
+   * x 자리는 **셀 기준**으로 잰다 — 뷰포트 기준으로 재면 포커스가 페이지를 가로로 밀 때(무대가 화면보다
+   * 넓은 프리뷰에서 실제로 82px 났다) 그 이동이 알약 이동으로 잘못 읽힌다.
+   */
+  const chipCells = Array.from(document.querySelectorAll('.bases-plus-chips'));
+  if (chipCells.length) {
+    result.chipFocusScroll = chipCells.slice(0, 2).map(function (box) {
+      const input = box.querySelector('.bases-plus-chip-input');
+      const removeEl = box.querySelector('.multi-select-pill-remove-button');
+      const cellEl = box.closest('.bases-plus-cell');
+      const at = () =>
+        removeEl ? Math.round(removeEl.getBoundingClientRect().left - cellEl.getBoundingClientRect().left) : null;
+      const overflows = box.scrollWidth > box.clientWidth;
+      const before = { scrollLeft: Math.round(box.scrollLeft), xLeft: at() };
+
+      input.focus();
+      const plain = { scrollLeft: Math.round(box.scrollLeft), xLeft: at() };
+
+      input.blur();
+      box.scrollLeft = before.scrollLeft;
+      input.focus({ preventScroll: true });
+      const guarded = { scrollLeft: Math.round(box.scrollLeft), xLeft: at() };
+
+      input.blur();
+      box.scrollLeft = before.scrollLeft;
+
+      return {
+        열: cellEl.getAttribute('data-property'),
+        넘침: overflows,
+        평시: before,
+        포커스: plain,
+        // x 가 커서 밑에서 얼마나 달아나는가 — 알약 폭(약 20px)보다 크면 클릭이 성립하지 않는다.
+        x이동: plain.xLeft === null ? null : plain.xLeft - before.xLeft,
+        포커스_스크롤막음: guarded,
+        x이동_스크롤막음: guarded.xLeft === null ? null : guarded.xLeft - before.xLeft,
+      };
+    });
+  }
+
+  /*
+   * 막대 채움(1.1 공통-2) — **기본 막대가 정말 옅어졌는지는 computed 값으로만 판정된다.**
+   * 강조색 100% 채움이면 rgb 가 진하게 나오고, 20% 섞임이면 배경 쪽으로 밀린 값이 나온다.
+   */
+  const paintedBarEl = document.querySelector('.bases-plus-tl-bar');
+  if (paintedBarEl) {
+    const labelEl = document.querySelector('.bases-plus-tl-bar-label');
+    result.barPaint = {
+      tinted: paintedBarEl.classList.contains('is-tinted'),
+      color: getComputedStyle(paintedBarEl).getPropertyValue('--bases-plus-tl-color').trim(),
+      background: getComputedStyle(paintedBarEl).backgroundColor,
+      boxShadow: getComputedStyle(paintedBarEl).boxShadow,
+      labelColor: labelEl ? getComputedStyle(labelEl).color : null,
+    };
+  }
+
   document.getElementById('probe').textContent = JSON.stringify(result, null, 1);
+})();
+`;
+
+/**
+ * 열 폭 실측 — **브라우저 안에서** 열마다 필요한 폭과 배정된 폭을 나란히 낸다(표-6 · 묶음 1 도구).
+ *
+ * 왜 따로 있나 — 자동 열 폭은 `tableView.measureContentWidth()` 가 **Node 안에서** 계산해 인라인
+ * `flex` 로 직렬화된다. 그런데 스텁 요소의 `scrollWidth`·`clientWidth` 는 0 고정이라(obsidian-stub.cjs)
+ * 그 계산이 언제나 하한(40)으로 떨어진다. 즉 프리뷰가 보여 주는 열 폭은 허구다. 여기서는 같은 알고리즘을
+ * **레이아웃이 있는 브라우저에서 다시 돌려** 허구와 실물을 같은 표에 놓는다.
+ *
+ * `needs` 는 `measureContentWidth` 와 같은 규칙이다 — 자식의 넘침까지 보고(안쪽 스크롤 컨테이너에서
+ * 넘침이 끊긴다) 상·하한(40 · 300)으로 자른다. 그래서 "코드가 레이아웃을 볼 수 있었다면 잡았을 폭" 이다.
+ */
+const MEASURE_SCRIPT = `
+(function () {
+  const out = document.getElementById('measure');
+  const table = document.querySelector('.bases-plus-table');
+  if (!table) { out.textContent = '(표가 없는 모드다 — table · sized · sizedGap · grouped 등에서 쓴다)'; return; }
+
+  const MIN = 40;   // columnWidths.ts MIN_COLUMN_WIDTH
+  const MAX = 300;  // tableView.ts MAX_AUTO_FIT_WIDTH
+  const shown = (el) => !!el && getComputedStyle(el).display !== 'none';
+  const round = (n) => Math.round(n * 100) / 100;
+
+  // tableView.ts measureContent() 와 같은 규칙 — 자식의 넘침 + 부모 여백.
+  const contentWidth = (el) => {
+    if (!el) return 0;
+    let widest = el.scrollWidth;
+    for (const child of Array.from(el.children)) {
+      widest = Math.max(widest, child.scrollWidth + (el.clientWidth - child.clientWidth));
+    }
+    return widest;
+  };
+
+  /*
+   * **고유 폭** — 상자에 갇히지 않은 내용의 폭. \`scrollWidth\` 는 내용이 상자보다 좁으면 **상자 폭**을
+   * 돌려주므로(넘칠 때만 내용 폭이다) 위 contentWidth 로는 "지금보다 좁아도 되는 열" 을 찾을 수 없다.
+   * 그래서 코어가 열 폭을 잴 때 쓰는 기법을 그대로 빌린다 — app.css:15680-15685 의
+   * \`.bases-td.is-measuring * { overflow: visible !important }\` +
+   * \`.bases-td.is-measuring *:not(input, select, textarea) { width: max-content !important }\`.
+   * 재고 나서 원래대로 되돌린다(스크린샷은 별도 실행이라 오염되지 않는다).
+   *
+   * \`flex: 0 0 auto\` 를 함께 준다 — 값 요소는 셀(flex 컨테이너)의 항목이라 \`width: max-content\` 만
+   * 주면 flex-shrink 가 도로 상자 폭으로 줄여 **잰 값이 늘 배정폭과 같아진다**(실측: 230 이 나와야 할
+   * 자리에서 220.75 가 나왔다).
+   *
+   * \`svg\` 도 뺀다 — 대체 요소라 \`width: max-content\` 가 **기본 치수 300px** 로 풀린다(실측: 헤더
+   * 아이콘 하나가 열마다 300 을 얹어 모든 열이 345~364 로 똑같이 나왔다). 코어 규칙에는 없는 예외지만
+   * 코어 아이콘은 치수를 갖고 우리 프리뷰의 아이콘 자리는 비어 있어서 여기서만 생기는 함정이다.
+   */
+  const measuringCss = document.createElement('style');
+  measuringCss.textContent =
+    '.bases-plus-measuring, .bases-plus-measuring * { overflow: visible !important; }' +
+    '.bases-plus-measuring, .bases-plus-measuring *:not(input, select, textarea, svg) { width: max-content !important; max-width: none !important; flex: 0 0 auto !important; }';
+  document.head.appendChild(measuringCss);
+
+  const intrinsicWidth = (el) => {
+    if (!el) return 0;
+    el.classList.add('bases-plus-measuring');
+    const width = el.getBoundingClientRect().width;
+    el.classList.remove('bases-plus-measuring');
+    return width;
+  };
+
+  const headers = Array.from(document.querySelectorAll('.bases-plus-thead .bases-plus-th')).filter(shown);
+  const rows = Array.from(document.querySelectorAll('.bases-plus-rows .bases-plus-row')).filter(shown);
+  const tableBox = table.getBoundingClientRect();
+  const columns = headers.map((th, i) => {
+    const cells = rows.map((row) => row.querySelectorAll('.bases-plus-cell')[i]).filter(shown);
+    const values = cells.map((cell) => cell.querySelector('.bases-plus-value'));
+    const label = th.querySelector('.bases-plus-th-label');
+    const need = Math.max(contentWidth(label), ...values.map(contentWidth));
+    const intrinsic = Math.max(intrinsicWidth(label), ...values.map(intrinsicWidth));
+    const box = th.getBoundingClientRect();
+    const bodyWidth = cells.length ? round(cells[0].getBoundingClientRect().width) : null;
+
+    return {
+      열: th.getAttribute('data-property'),
+      // 직렬화된 인라인 flex — Node 가 정한 값이다. 자동 폭이면 \`1 0 <잰폭>px\`, 확정 폭이면 \`0 0 Npx\`.
+      정한값: th.style.flex || '(없음)',
+      배정폭: round(box.width),
+      본문폭: bodyWidth,
+      어긋남: bodyWidth === null ? null : round(Math.abs(box.width - bodyWidth)),
+      // 브라우저가 본 "내용이 다 보이는 폭" — 코드의 measureContentWidth() 가 레이아웃을 볼 수 있었다면 낸 값.
+      // **배정폭보다 작아지지 않는다** — scrollWidth 는 넘칠 때만 내용 폭이다. 그래서 고유폭을 함께 낸다.
+      내용폭: Math.ceil(need),
+      고유폭: Math.ceil(intrinsic),
+      필요폭: Math.min(MAX, Math.max(MIN, Math.ceil(need))),
+      필요폭_고유: Math.min(MAX, Math.max(MIN, Math.ceil(intrinsic))),
+      상한에걸림: Math.ceil(intrinsic) > MAX,
+      잘림: values.some((el) => el && el.scrollWidth > el.clientWidth + 1),
+      왼쪽: round(box.left - tableBox.left),
+      오른쪽: round(box.right - tableBox.left),
+    };
+  });
+
+  measuringCss.remove();
+
+  const last = columns[columns.length - 1] || null;
+  const rowsEl = document.querySelector('.bases-plus-rows');
+  const doc = document.documentElement;
+
+  out.textContent = JSON.stringify({
+    화면폭: doc.clientWidth,
+    // 넘침은 clientWidth 로 잰다 — innerWidth 는 헤드리스 스크롤바(15px)를 포함해 넘침을 놓친다.
+    가로넘침: doc.scrollWidth - doc.clientWidth,
+    표: {
+      폭: round(tableBox.width),
+      clientWidth: table.clientWidth,
+      scrollWidth: table.scrollWidth,
+      가로스크롤: table.scrollWidth - table.clientWidth,
+      // 표가 화면보다 넓으면 **뷰**가 스크롤을 흡수한다(C7) — 표 자신은 내용만큼 늘어나므로 0 이다.
+      뷰가로스크롤: (function () {
+        const view = document.querySelector('.bases-plus-view');
+        return view ? view.scrollWidth - view.clientWidth : null;
+      })(),
+      행컨테이너폭: rowsEl ? round(rowsEl.getBoundingClientRect().width) : null,
+    },
+    열: columns,
+    마지막열: last && {
+      열: last.열,
+      오른쪽: last.오른쪽,
+      표끝: round(tableBox.width),
+      // 0 이면 마지막 열이 표 오른쪽 끝에 닿는다. 양수면 빈 자리가 남고, 음수면 표 밖으로 넘친다.
+      빈자리: round(tableBox.width - last.오른쪽),
+      끝에닿음: Math.abs(round(tableBox.width - last.오른쪽)) <= 1,
+    },
+    열폭합: round(columns.reduce((sum, col) => sum + col.배정폭, 0)),
+  }, null, 1);
 })();
 `;
 
@@ -2249,7 +3430,7 @@ function serialize(el) {
 	const declarations = Object.keys(el.style)
 		.filter((name) => el.style[name] !== '' && el.style[name] !== undefined)
 		.map((name) => `${name.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())}:${el.style[name]}`);
-	if (el.hidden) declarations.push('display:none');
+	// 감춘 요소는 위 `style.display: none` 으로 이미 실린다 — 스텁 `hide()` 가 실물처럼 그 값만 바꾼다(1.15.0).
 
 	const style = declarations.length ? ` style="${esc(declarations.join(';'))}"` : '';
 	// 입력칸의 현재 값은 attr 이 아니라 프로퍼티로 들어간다(inputEl.value = ...) — 화면에 글자가 보이게 실어 준다.
@@ -2343,15 +3524,23 @@ async function main() {
 	fs.writeFileSync(pagePath, html);
 	console.log('페이지:', pagePath);
 
-	if (flag('probe')) {
+	if (flag('probe') || flag('measure')) {
 		const dom = runChrome(['--dump-dom', `file://${pagePath}`]);
-		const match = dom.match(/<pre id="probe">([\s\S]*?)<\/pre>/);
-		console.log(match ? match[1].replace(/&quot;/g, '"') : '(probe 결과 없음)');
+		const dump = (id) => {
+			const match = dom.match(new RegExp(`<pre id="${id}">([\\s\\S]*?)</pre>`));
+			// --dump-dom 은 HTML 이스케이프된 본문을 준다 — JSON 으로 되돌리려면 되돌려 놓는다.
+			return match
+				? match[1].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
+				: `(${id} 결과 없음)`;
+		};
+
+		if (flag('probe')) console.log(dump('probe'));
+		if (flag('measure')) console.log(dump('measure'));
 	}
 
 	if (flag('shot')) {
 		const shotPath = path.resolve(OUT_DIR, flagValue('shot', `${mode}.png`));
-		const height = { compare: 330, modal: 620, embed: 380, paged: 220, ordering: 200, grouped: 240, valueOrder: 320, timeline: 260, timelineWide: 260, timelineScrolled: 260, timelineScrolledGroup: 340, timelineOrdering: 260, timelineFill: 260, timelineWeek: 260, timelineGroupOrder: 340, timelineRegression: 900, timelineWeekWide: 260, timelineColorModal: 360, timelineColor: 260, timelineGrouped: 340, calendar: 700, calendarStates: 760, calendarExpanded: 740, calendarWeek: 340, calendarEmbed: 340, calendarPicker: 380, calendarPlain: 700, graph: 300, graphDense: 300, graphSeries: 300, graphEmpty: 120, graphEmbed: 300, graphLegendOff: 300, graphWindow: 300 }[mode] || 240;
+		const height = { autoWidth: 240, autoWidthSingle: 200, chipsEditing: 240, groupMove: 300, chips: 240, compare: 330, modal: 620, modalNotice: 620, modalLayers: 620, embed: 380, paged: 220, ordering: 200, grouped: 240, valueOrder: 320, timeline: 260, timelineWide: 260, timelineScrolled: 260, timelineScrolledGroup: 340, timelineOrdering: 260, timelineFill: 260, timelineWeek: 260, timelineGroupOrder: 340, timelineRegression: 900, timelineWeekWide: 260, timelineOutlinks: 320, timelineOutlinksEmbed: 340, timelineOutlinksEmbedCollapsed: 260, timelineColorModal: 440, timelineColor: 260, timelineDefault: 260, timelineDefaultPicked: 260, colorPair: 1000, timelineGrouped: 340, calendar: 700, calendarStates: 760, calendarExpanded: 740, calendarWeek: 340, calendarEmbed: 340, calendarPicker: 380, calendarPlain: 700, kanban: 560, kanbanLocked: 560, kanbanEmbed: 560, calendarProgress: 700, calendarTasksOnly: 700, progressPair: 1000, graph: 300, graphDense: 300, graphSeries: 320, graphRangeZero: 300, graphRangeData: 300, graphRangeManual: 320, graphSized: 240, graphEmpty: 120, graphEmbed: 300, graphLegendOff: 300, graphWindow: 300 }[mode] || 240;
 		runChrome([`--window-size=${parseInt(flagValue('width', '900px'), 10) + 20},${height}`, `--screenshot=${shotPath}`, `file://${pagePath}`]);
 		console.log('스크린샷:', shotPath);
 	}

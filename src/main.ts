@@ -7,6 +7,7 @@ import { PLUS_TABLE_VIEW_TYPE, registerPlusTableView } from './views/tableView';
 import { PLUS_TIMELINE_VIEW_TYPE, registerPlusTimelineView } from './views/timelineView';
 import { PLUS_CALENDAR_VIEW_TYPE, registerPlusCalendarView } from './views/calendarView';
 import { PLUS_GRAPH_VIEW_TYPE, registerPlusGraphView } from './views/graphView';
+import { PLUS_KANBAN_VIEW_TYPE, registerPlusKanbanView } from './views/kanbanView';
 
 export default class BasesPlusPlugin extends Plugin {
 	settings: BasesPlusSettings = { ...DEFAULT_SETTINGS };
@@ -31,7 +32,9 @@ export default class BasesPlusPlugin extends Plugin {
 			!registerPlusTableView(this, host) ||
 			!registerPlusTimelineView(this, host) ||
 			!registerPlusCalendarView(this) ||
-			!registerPlusGraphView(this)
+			!registerPlusGraphView(this) ||
+			// 칸반은 그룹·페이징을 쓰지만 열마다 자기 값이 있어 설정 탭 기본값이 필요 없다 — host 를 넘기지 않는다.
+			!registerPlusKanbanView(this)
 		) {
 			console.error('Bases Plus: view registration failed because the Bases core plugin is disabled.');
 		}
@@ -45,6 +48,7 @@ export default class BasesPlusPlugin extends Plugin {
 				PLUS_TIMELINE_VIEW_TYPE,
 				PLUS_CALENDAR_VIEW_TYPE,
 				PLUS_GRAPH_VIEW_TYPE,
+				PLUS_KANBAN_VIEW_TYPE,
 			],
 		});
 

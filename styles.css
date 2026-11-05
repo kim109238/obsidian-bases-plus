@@ -71,7 +71,7 @@
  * 갖게 되어 그 전제가 사라졌다.**
  *
  * 이걸 안 하면 열 합이 화면보다 넓을 때 **행 상자가 화면 폭에서 끝난다** — 행이 긋는 가로 구분선과
- * 표 테두리가 거기서 잘려, 오른쪽 열들 사이에 선 없는 빈 띠가 생긴다(마스터 9차 2번 · 캡처 211651).
+ * 표 테두리가 거기서 잘려, 오른쪽 열들 사이에 선 없는 빈 띠가 생긴다(마스터 9차 2번).
  */
 .bases-plus-table {
 	width: max-content;
@@ -203,7 +203,7 @@
 	 * `--background-modifier-form-field` 는 라이트에서 흰색(`--color-base-00`, app.css:2881)이고,
 	 * 코어는 그 값을 `input[type=...]` 의 기본·`:hover`·`:active` 에 칠한다. 그중 `:hover` 는 명시도가
 	 * (0,2,1)이라 우리 두 단짜리 리셋(0,2,0)을 **이긴다** — 마우스를 올린 순간 알약 칸의 상시 입력칸이
-	 * 흰 네모로 떠서 셀 배경과 어긋났다(마스터 10차 1번 · 캡처 214712).
+	 * 흰 네모로 떠서 셀 배경과 어긋났다(마스터 10차 1번).
 	 *
 	 * 상태마다 셀렉터로 싸우는 대신 **변수를 꺼서** 모든 상태를 한 번에 잡는다 — 네이티브도 검색 줄에서
 	 * 같은 방식을 쓴다(`.bases-search-row`, app.css:14960-14964).
@@ -215,13 +215,38 @@
 }
 
 /*
- * 열 폭은 균등 분배다(flex-basis 0 — 헤더와 본문이 같은 규칙이라 열이 어긋나지 않는다).
- * 다만 첫 열은 대개 파일 이름이라 두 배로 준다 — 네이티브가 내용을 재서 정하는 폭에 가장 가까운 근사다.
- * 실제 열 폭 조절·가로 스크롤은 묶음 B 소관이다.
+ * 열 폭을 아직 못 잰 순간의 바탕값(C2·C3 가 재고 나서 인라인으로 덮는다). 균등 분배에 첫 열만 두 배다 —
+ * 첫 열은 대개 파일 이름이라 가장 넓다. 잰 값이 붙는 즉시 이 규칙은 뜻을 잃는다.
  */
 .bases-plus-thead > .bases-plus-th:first-child,
 .bases-plus-row > .bases-plus-cell:first-child {
 	flex-grow: 2;
+}
+
+/*
+ * **열 폭을 재는 순간만** 켜진다(C2). 코어가 열 폭을 잴 때 쓰는 기법 그대로다
+ * (app.css:15680 `.bases-td.is-measuring`) — 상자를 내용 폭으로 풀어야 "지금보다 좁아도 되는 열"이 보인다.
+ * `scrollWidth` 로는 안 된다: 내용이 상자보다 좁으면 상자 폭이 나와서 한 번 넓어진 열이 안 좁아진다.
+ *
+ * `svg` 는 건드리지 않는다 — 대체 요소라 `width: max-content` 가 **기본 치수 300px** 로 풀린다.
+ * 아이콘 하나가 열마다 300 을 얹는 사고를 프리뷰 측정 도구에서 이미 겪었다.
+ */
+.bases-plus-table.is-measuring .bases-plus-th,
+.bases-plus-table.is-measuring .bases-plus-cell {
+	flex: 0 0 auto !important;
+	width: max-content !important;
+	min-width: 0 !important;
+	max-width: none !important;
+	overflow: visible !important;
+}
+
+.bases-plus-table.is-measuring .bases-plus-th-label,
+.bases-plus-table.is-measuring .bases-plus-value,
+.bases-plus-table.is-measuring .bases-plus-chips {
+	flex: 0 0 auto !important;
+	width: max-content !important;
+	max-width: none !important;
+	overflow: visible !important;
 }
 
 /*
@@ -495,31 +520,36 @@
 }
 
 /*
- * 빈 날짜 칸의 흐린 플레이스홀더. 노출 조건을 네이티브와 같게 맞췄다 — 평시에는 안 보이고
- * **호버·포커스 때만** 드러난다(app.css:15656-15664 `.bases-td .metadata-input.mod-date.is-empty`).
- * 마스터 캡처 203254 에서 빈 칸의 "연도. 월. 일." 이 보였던 것은 그 행이 호버 중이었기 때문이다
- * (툴팁 "날짜 선택도구 표시" 가 그 칸 아래에 걸려 있는 것이 근거).
- * 표시 전용이라 포인터를 받지 않는다 — 클릭은 셀이 받아 기존 편집 경로로 간다.
+ * 날짜 칸의 **살아 있는 입력**(표-1). 마크업이 네이티브 속성 편집기와 같아(`metadata-input …mod-date`)
+ * 배경·테두리·여백·안내 글자 색은 코어 규칙과 위 `.bases-plus-cell` 의 변수 끄기가 이미 맡는다.
+ * 남는 것은 높이 하나뿐이다 — **대조군으로 확인했다**(우리 규칙을 지우고 computed 값을 다시 읽었을 때
+ * 달라진 것은 min-height 0→30px · 입력 상자 18→30px 뿐이고 배경·여백·모서리·안내 색은 그대로였다).
  */
-.bases-plus-cell .bases-plus-empty-date {
+.bases-plus-cell .bases-plus-value input.bases-plus-date-input {
+	/*
+	 * 코어 `.metadata-input-text` 의 `min-height: var(--input-height)`(30px)는 행 높이와 같아서
+	 * 셀 안쪽 높이(행 30 − 여백 8 = 22px)를 넘긴다. 전에는 입력이 `disabled` 라 코어의
+	 * `.bases-rendered-value input[disabled=true] { min-height: 0 }`(app.css:14439)를 받아 안 보이던 함정이다.
+	 */
+	min-height: 0;
+}
+
+/*
+ * 값이 빈 날짜 칸은 평시에 안 보이고 **호버·포커스 때만** 드러난다 — 네이티브 표와 같은 조건이다
+ * (app.css:15704-15712 `.bases-td .metadata-input.mod-date.is-empty`). 표시 전용이 아니라 살아 있는
+ * 입력이므로 드러난 뒤 그 자리에서 바로 고를 수 있다.
+ */
+.bases-plus-cell .bases-plus-value input.bases-plus-date-input.is-empty {
 	opacity: 0;
-	width: 100%;
-	border: none;
-	background: transparent;
-	box-shadow: none;
-	padding: 0;
-	font-size: inherit;
-	pointer-events: none;
-	--input-placeholder-color: var(--text-faint);
 }
 
 @media (hover: hover) {
-	.bases-plus-cell:hover .bases-plus-empty-date {
+	.bases-plus-cell:hover .bases-plus-value input.bases-plus-date-input.is-empty {
 		opacity: 1;
 	}
 }
 
-.bases-plus-cell:focus-within .bases-plus-empty-date {
+.bases-plus-cell:focus-within .bases-plus-value input.bases-plus-date-input.is-empty {
 	opacity: 1;
 }
 
@@ -545,6 +575,8 @@
 	align-items: center;
 	gap: var(--size-2-2);
 	width: 100%;
+	/* 알약 사이 드롭 표시자가 이 상자 안에서 좌표를 잡는다(표-3·표-8). */
+	position: relative;
 	/* 코어의 min-height 는 --input-height(30px)라 셀 안쪽 높이(행 30 − 여백 8)를 넘는다. */
 	min-height: 0;
 	overflow-x: auto;
@@ -662,7 +694,7 @@
 	 * **편집 중인 칸은 제외한다.** `.bases-plus-cell.is-editable:hover`(0,3,0)가
 	 * `.bases-plus-cell.is-editing`(0,2,0)을 이겨서, 편집 칸 위에 마우스를 올리면 불투명한 편집 배경이
 	 * 반투명 호버 배경으로 **바뀌어** 버렸다. 여러 줄로 자란 칸에서는 그 아래 행 글자가 비쳤다
-	 * (마스터 9차 1번 — 캡처 211911 오버 시 / 211925 벗어남 정상).
+	 * (마스터 9차 1번 — 올리고 있는 동안만 그렇고 벗어나면 정상).
 	 * 편집 칸은 이미 자기 배경·강조 테두리를 갖고 있으니 호버 신호가 따로 필요 없다.
 	 */
 	.bases-plus-cell.is-editable:not(.is-editing):hover {
@@ -741,9 +773,14 @@
 	--bases-plus-lead: var(--size-2-1);
 }
 
-/* 그룹 페이저는 감싸는 줄(그룹 푸터)이 이미 축을 잡아 자기 여백을 갖지 않는다 — 두 번 밀지 않게. */
+/*
+ * 그룹 페이저는 감싸는 줄(그룹 푸터)이 이미 축을 잡아 자기 여백을 갖지 않는다 — 두 번 밀지 않게.
+ * 칸반 열 페이저도 같은 한 줄이다(열 바닥이 축을 잡는다). 여기서 빠지면 버튼이 블록으로 서서 `‹`·`1 / 3`·`›`
+ * 가 세로로 쌓인다(1.1 신규-1 실기동 — 실브라우저 실측 display block · 세 조각 top 182·206·222).
+ */
 .bases-plus-footer-bar,
-.bases-plus-group-pager {
+.bases-plus-group-pager,
+.bases-plus-kb-pager {
 	display: flex;
 	align-items: center;
 	height: 100%;
@@ -945,7 +982,8 @@
  * 드롭 자리. 코어 드롭 표시자(app.css:10468-10478)의 선언을 옮기고 두께만 표 드래그 토큰으로 잡았다.
  * 감싸는 요소가 `position: relative` 라야 그 안에서 좌표를 잡는다(`.bases-plus-rows`·값 순서 목록).
  */
-.bases-plus-drop-indicator {
+.bases-plus-drop-indicator,
+.bases-plus-column-drop {
 	position: absolute;
 	inset-inline: 0;
 	height: 0;
@@ -955,8 +993,74 @@
 	z-index: 2;
 }
 
-.bases-plus-drop-indicator:not(.is-active) {
+.bases-plus-drop-indicator:not(.is-active),
+.bases-plus-column-drop:not(.is-active) {
 	display: none;
+}
+
+/*
+ * 알약을 그 자리에서 고칠 때의 입력(표-4). 알약 상자 안을 채우고 자기 장식은 갖지 않는다 —
+ * 상자·배경·모서리는 코어 `.multi-select-pill` 이 이미 그린다. 리셋 이유는 알약 칸 입력과 같다
+ * (코어가 `input[type='text']` 를 타입 선택자로 잡아 두 단짜리로는 진다).
+ */
+.bases-plus-cell .multi-select-pill .bases-plus-pill-input {
+	border: none;
+	border-radius: 0;
+	box-shadow: none;
+	background: transparent;
+	padding: 0;
+	height: auto;
+	min-height: 0;
+	font-size: inherit;
+	line-height: inherit;
+	color: inherit;
+	/* 값 길이에 맞춰 자란다 — 고정 폭이면 긴 값이 상자 밖으로 나간다. */
+	width: 100%;
+	min-width: 4ch;
+}
+
+.bases-plus-cell .multi-select-pill .bases-plus-pill-input:focus,
+.bases-plus-cell .multi-select-pill .bases-plus-pill-input:focus-visible {
+	box-shadow: none;
+	border: none;
+	outline: none;
+}
+
+/* 고치는 중인 알약은 지금 대상이라는 것이 보여야 한다 — 셀 편집과 같은 강조를 쓴다. */
+.bases-plus-cell .multi-select-pill.is-editing {
+	box-shadow: var(--bases-table-cell-shadow-focus);
+}
+
+/*
+ * 항목을 끌어 옮길 대상 그룹(공통-1) — 헤딩을 강조해 "여기 놓으면 이 그룹" 이 보이게 한다.
+ * 넣을 방법이 없는 그룹(수식 그룹에 옵션 미지정)은 아예 대상으로 잡히지 않아 이 표시도 서지 않는다.
+ */
+.bases-plus-view .bases-plus-group-heading.is-drop-target {
+	background-color: var(--background-modifier-hover);
+	box-shadow: inset 0 0 0 var(--table-drop-indicator-half-width) var(--interactive-accent);
+}
+
+/*
+ * 열 사이의 드롭 자리(표-5) — 헤더 줄 안에서 세로 막대로 선다.
+ * 머리 줄에 `position` 을 새로 주지 않는다 — 이미 `sticky` 라(위 `.bases-plus-thead`) 그 자체로
+ * 절대 배치의 기준이 된다. `relative` 로 덮으면 머리 줄이 스크롤에 따라 붙어 있지 못한다.
+ */
+.bases-plus-column-drop {
+	inset-inline: auto;
+	top: 0;
+	bottom: 0;
+	height: auto;
+}
+
+/*
+ * 알약 사이의 드롭 자리(표-3·표-8) — 같은 표시자를 **세로로 세운다.** 알약은 옆으로 늘어서므로
+ * 가로 막대로는 자리를 가리킬 수 없다. 두께·색·모서리는 위 규칙을 그대로 물려받는다.
+ */
+.bases-plus-cell .bases-plus-chip-drop {
+	inset-inline: auto;
+	top: 0;
+	bottom: 0;
+	height: auto;
 }
 
 /*
@@ -1139,13 +1243,17 @@
 	--icon-stroke: var(--icon-s-stroke-width);
 }
 
-/* 안내 문구는 헤더 아래 별도 띠. 왼쪽 축은 헤더와 같다. */
+/*
+ * 안내 문구는 편집기 **아래** 띠다(0828 개정). 위에 두면 모달의 첫 줄이 안내가 되어, 코어가 오른쪽 위에
+ * 절대 배치로 그리는 닫기 X 가 그 글자 위에 앉는다 — 첫 줄은 편집기 머리띠여야 X 와 높이가 맞는다.
+ * 그래서 구분선도 위로 옮겼다.
+ */
 .bases-plus-modal-notice {
 	flex: 0 0 auto;
 	padding: var(--size-2-3) var(--bases-plus-modal-inset);
 	color: var(--text-muted);
 	font-size: var(--font-ui-smaller);
-	box-shadow: 0 var(--border-width) 0 var(--background-modifier-border);
+	box-shadow: 0 calc(var(--border-width) * -1) 0 var(--background-modifier-border);
 }
 
 .bases-plus-modal-leaf {
@@ -1161,18 +1269,50 @@
 	min-height: 0;
 }
 
-/* 모달이 이미 제목을 보여준다 — 분리된 leaf 의 뷰 헤더는 탭 문맥이 없어 중복이다. */
-.bases-plus-modal-leaf .view-header {
-	display: none;
+/*
+ * **편집기 머리띠를 되살린다**(0828 개정 — 추가 조사 과제 1). 더보기 메뉴·고칠 수 있는 제목·읽기 전환이
+ * 전부 이 안에 있고, 감추면 모달이 편집 화면과 달라진다.
+ *
+ * 억지로 켜는 이유 — 코어가 `body:not(.show-view-header):not(.is-phone) .view-header { display: none }`
+ * 으로 **설정 하나에 이 줄 전체를 끈다**(app.css:4314, 명시도 0,3,1). 그 설정은 기본 켜짐이지만
+ * (app.js 오프셋 1246958 `showViewHeader:!0`) 꺼 둔 사용자에게는 모달의 머리가 통째로 사라진다.
+ * 모달 안에서는 탭 제목 줄이 따로 없으므로 여기서만 되켠다. 명시도 (0,4,0) 이라 그 규칙을 이긴다.
+ */
+/*
+ * 편집기 머리띠는 아래 테두리가 **높이 안에** 들어간다(border-box) — 잉크가 서는 줄은 40 이 아니라 39 다.
+ * 닫기 X 를 40 기준으로 세우면 액션 버튼과 0.5px 어긋난다(프리뷰 실측: X 중심 20 · 버튼 중심 19.5).
+ * 값 순서 대화상자는 우리 머리띠(테두리 없이 그림자)라 40 이 맞으므로, 이 보정은 노트 모달에만 건다.
+ */
+.modal.bases-plus-note-modal .modal-header-button,
+.modal.bases-plus-note-modal .modal-close-button {
+	top: calc(
+		(var(--header-height) - var(--border-width) - var(--bases-plus-modal-close-size)) / 2
+	);
+}
+
+.modal.bases-plus-note-modal .bases-plus-modal-leaf .view-header {
+	display: flex;
+	/* 닫기 X 자리를 비운다. 축(12) + X 박스(26) + 간격(8) — 우리 머리띠가 쓰던 산식 그대로다. */
+	padding-inline-end: calc(
+		var(--bases-plus-modal-inset) + var(--bases-plus-modal-close-size) + var(--size-4-2)
+	);
 }
 
 /*
- * 네이티브는 .view-content 높이를 calc(100% - var(--header-height)) 로 잡는다(app.css:4400).
- * 헤더를 감추면 그 40px 이 빈칸으로 남으므로 여기서 되돌린다.
- * 셀렉터를 3단으로 쓴 이유는 같은 명시도(0,2,0)의 네이티브 규칙과 로드 순서로 다투지 않기 위해서다.
+ * 모달 안에서 연 층이 모달 뒤로 숨지 않게 한다(마스터 확인 — base 툴바 "속성" 목록이 모달 밑에 깔렸다).
+ *
+ * 코어는 base 툴바 메뉴(정렬·그룹·필터·속성·결과·뷰 전환·수식 편집)·새 항목 팝오버·링크 미리보기·새 항목 안내를
+ * **body 직속**에 붙이고 `--layer-popover`(30)로 세운다. 모달 컨테이너도 body 직속인데 `--layer-modal`(50)이라
+ * 그대로면 모달 밑에 깔린다(1.15.0 app.css `.bases-toolbar-menu`·`.popover`·`.tooltip.bases-filter-query-message`).
+ *
+ * - **우리 모달 뒤에 붙은 것만** 올린다(`~`). 모달이 열리기 전부터 있던 층은 그대로 밑에 남는다
+ * - 값은 모달과 **같은 층**이다. 한 단 높이면 그 위에 나중에 열린 모달(확인 대화상자 등)까지 덮는다 —
+ *   같은 층이면 DOM 순서, 곧 연 순서대로 쌓인다. 코어 메뉴(65)·제안 목록(60)은 원래 모달 위라 손대지 않는다
  */
-.bases-plus-modal-leaf .workspace-leaf-content .view-content {
-	height: 100%;
+.modal-container.bases-plus-note-modal-container ~ .menu.bases-toolbar-menu,
+.modal-container.bases-plus-note-modal-container ~ .popover.hover-popover,
+.modal-container.bases-plus-note-modal-container ~ .tooltip.bases-filter-query-message {
+	z-index: var(--layer-modal);
 }
 
 /* ==========================================================================
@@ -1190,8 +1330,11 @@
 }
 
 /*
- * 색표는 **옵시디언 8색 팔레트**다. 우리가 색을 만들지 않는다 — 테마가 이 변수들을 다시 정의하면
- * 막대 색도 함께 따라온다(스1 · 확정 8-2). 순서는 그래프 뷰 명세가 정한 그대로다.
+ * 색표는 **옵시디언 8색 팔레트 + 회색 한 칸**이다. 우리가 색을 만들지 않는다 — 테마가 이 변수들을 다시
+ * 정의하면 막대 색도 함께 따라온다(스1 · 확정 8-2). 순서는 그래프 뷰 명세가 정한 그대로다.
+ *
+ * **아홉째는 색이 아니라 의미 토큰이다**(1.1 타임라인-4). `--color-*` 에는 회색이 없어
+ * 우리가 지으면 원칙에 걸린다 — 흐린 글자색을 빌리면 라이트·다크와 테마를 그대로 따라간다.
  *
  * **모달에도 함께 건다.** 코어 모달은 `body` 직속이라 우리 뷰 바깥에 서고, 뷰에만 정의하면 대화상자의
  * 스와치가 값을 못 찾아 배경이 통째로 비어 빈 네모만 보인다(마스터 1차 21번 — 실물에서만 나는 종류다).
@@ -1206,6 +1349,7 @@
 	--bases-plus-series-6: var(--color-cyan);
 	--bases-plus-series-7: var(--color-pink);
 	--bases-plus-series-8: var(--color-yellow);
+	--bases-plus-series-9: var(--text-muted);
 }
 
 /* 가로·세로 스크롤을 한 요소가 맡는다 — 왼쪽 판과 머리가 그 안에서 sticky 로 남는다(A1·A2). */
@@ -1213,6 +1357,16 @@
 	--bases-plus-tl-label-width: 320px;
 	--bases-plus-tl-unit-width: 32px;
 	--bases-plus-tl-axis-width: 0px;
+	/*
+	 * 주말 띠와 주 경계선(1.1 타임라인-3). **여기서 늘 값을 갖는다** — 트랙 배경이 격자선과 한 선언에
+	 * 있어서, 이 변수가 하나라도 없는 값이 되면 `background-image` 가 통째로 무효가 되어 격자까지
+	 * 사라진다(마스터 4차 2번의 증상). 꺼는 것은 값을 지우는 것이 아니라 `is-week-bands` 를 떼는 것이다.
+	 */
+	--bases-plus-tl-weekend-left: 0px;
+	--bases-plus-tl-week-left: 0px;
+	/* 주말 칠은 달력 주말 칸과 **같은 토큰**이다 — 두 뷰가 같은 날을 같은 농도로 칠한다. */
+	--bases-plus-tl-weekend: transparent;
+	--bases-plus-tl-week-line: transparent;
 
 	overflow: auto;
 	/* 트랙이 가로로 넓어도 뷰가 그 폭을 강요하지 않는다 — 임베드에서 노트 폭을 밀어내지 않게. */
@@ -1388,10 +1542,15 @@
 /*
  * 여백 열이 **비어 있는 경우**를 막는다. 그룹 순서만 켜면 행에는 손잡이가 안 그려지는데(표와 같은 규칙),
  * 그래도 왼쪽 판은 여백 열만큼 안쪽에 붙으므로 그 16px 이 아무것도 안 덮는 띠로 남아 **트랙의 막대와 격자가
- * 판 왼쪽 바깥으로 비친다**(마스터 5차 요청 캡처 230258 — 임베드에서 눈에 띄었다).
+ * 판 왼쪽 바깥으로 비친다**(마스터 5차 요청 — 임베드에서 눈에 띄었다).
  * 손잡이가 없을 때만 같은 자리에 불투명한 자리채움을 세운다.
+ *
+ * **연관 행은 행 순서를 켜도 손잡이가 없다**(순서 대상이 아니다) — 같은 자리채움을 늘 받는다. 빠지면 그 줄만
+ * 16px 짧게 시작해 트랙과 오늘 칸이 윗줄보다 왼쪽으로 밀리고, 빈 여백 열로 자기 트랙이 비쳐 세로선이
+ * 한 줄 더 생긴다(마스터 1.1 확인 발견 2).
  */
-.bases-plus-view.is-timeline.is-ordering:not(.is-row-ordering) .bases-plus-row::before {
+.bases-plus-view.is-timeline.is-ordering:not(.is-row-ordering) .bases-plus-row::before,
+.bases-plus-view.is-timeline.is-ordering .bases-plus-row.is-linked::before {
 	content: "";
 	position: sticky;
 	inset-inline-start: 0;
@@ -1412,7 +1571,7 @@
 
 /*
  * 끄는 중인 헤딩 — **띠 색을 지우지 않고 그 위에 덧칠한다.** 반투명 한 색으로 갈아 끼우면 뒤의 오늘 틴트와
- * 격자가 그대로 비쳐, 끌고 있는 띠 안에만 색 얼룩이 생긴다(마스터 2차 요청 캡처 171754).
+ * 격자가 그대로 비쳐, 끌고 있는 띠 안에만 색 얼룩이 생긴다(마스터 2차 요청).
  * 배경 이미지로 얹으면 불투명한 띠 위에 같은 세기의 강조가 남는다.
  */
 .bases-plus-view.is-timeline .bases-plus-group-heading.is-being-dragged {
@@ -1461,11 +1620,60 @@
 	 *
 	 * 모든 `var()` 에 폴백을 둔다 — 변수가 하나라도 비면 선언이 통째로 무효가 되는 성질을 막는다.
 	 */
-	background-image: repeating-linear-gradient(
-		to right,
-		var(--bases-table-border-color, currentColor) 0 var(--bases-table-column-border-width, 1px),
-		transparent var(--bases-table-column-border-width, 1px) var(--bases-plus-tl-unit-width, 32px)
-	);
+	background-image:
+		/*
+		 * 주 경계선 — 7칸마다 한 줄(1.1 타임라인-3). **격자보다 위 층이어야 한다.** 주 경계는 언제나
+		 * 칸 경계이기도 해서 격자선과 정확히 같은 x 에 서는데, 격자가 위에 있으면 옅은 격자선이 진한
+		 * 주 경계선을 한 픽셀도 남김없이 덮는다(첫 캡처에서 선이 아예 안 보였다).
+		 */
+		linear-gradient(
+			to right,
+			var(--bases-plus-tl-week-line, transparent) 0 var(--bases-table-column-border-width, 1px),
+			transparent var(--bases-table-column-border-width, 1px)
+		),
+		/* 격자 — 주 경계 아래, 주말 띠 위다. */
+		repeating-linear-gradient(
+			to right,
+			var(--bases-table-border-color, currentColor) 0 var(--bases-table-column-border-width, 1px),
+			transparent var(--bases-table-column-border-width, 1px) var(--bases-plus-tl-unit-width, 32px)
+		),
+		/* 주말 띠 — 토·일 두 칸이 붙어 있어 한 덩어리다. */
+		linear-gradient(
+			to right,
+			var(--bases-plus-tl-weekend, transparent) 0 calc(var(--bases-plus-tl-unit-width, 32px) * 2),
+			transparent calc(var(--bases-plus-tl-unit-width, 32px) * 2)
+		);
+	/*
+	 * 아래 두 층은 **한 주(7칸)짜리 그림을 그대로 되풀이한다.** 되풀이 단위를 주기와 정확히 맞추면
+	 * 자리를 옮겨도 이음매가 생기지 않는다 — `repeating-linear-gradient` 의 색 정지점으로 위상을 주면
+	 * 주기가 넘어가는 자리(원점이 주 끝에 걸릴 때)에서 규칙이 둘로 갈린다.
+	 */
+	background-size:
+		calc(var(--bases-plus-tl-unit-width, 32px) * 7) 100%,
+		auto,
+		calc(var(--bases-plus-tl-unit-width, 32px) * 7) 100%;
+	background-position:
+		var(--bases-plus-tl-week-left, 0px) 0,
+		0 0,
+		var(--bases-plus-tl-weekend-left, 0px) 0;
+	background-repeat: repeat;
+}
+
+/*
+ * 주말·주 경계는 **일 배율에서만** 켠다(1.1 타임라인-3). 주 이상 배율에서는 한 칸이
+ * 여러 날이라 그 안의 토·일만 칠할 수 없다. 위 선언은 그대로 두고 색만 들어온다 — 선언을 갈아 끼우면
+ * 격자까지 함께 흔들린다.
+ */
+.bases-plus-timeline.is-week-bands {
+	/*
+	 * 달력 주말 칸의 토큰(`--background-primary-alt`)을 그대로 쓰면 **여기서는 안 보인다** — 라이트에서
+	 * `#fafafa` 대 `#ffffff` 라 2% 차이다(probe 실측). 칸이 큰 달력에서는 그 정도로 읽히지만 32px 세로
+	 * 띠에서는 없는 것과 같다. 오늘 틴트가 쓰는 것과 같은 산식으로 본문색을 옅게 섞어 올린다 —
+	 * 색을 짓는 것이 아니라 테마 색을 비율로 쓰는 것이라 라이트·다크를 그대로 따라간다.
+	 */
+	--bases-plus-tl-weekend: color-mix(in oklch, var(--text-normal) 5%, transparent);
+	/* 주 경계선도 같은 사정이다 — 격자선(`--bases-table-border-color`)과 한 눈에 갈릴 만큼은 진해야 한다. */
+	--bases-plus-tl-week-line: color-mix(in oklch, var(--text-normal) 30%, transparent);
 }
 
 /*
@@ -1485,13 +1693,23 @@
 	pointer-events: none;
 }
 
-/* tm 의 막대를 옮기되 높이만 우리 행(30px)에 맞춘다 — 30 − 8 = 22px(C1). */
+/*
+ * tm 의 막대를 옮기되 높이만 우리 행(30px)에 맞춘다 — 30 − 8 = 22px(C1).
+ *
+ * **채움은 언제나 옅다**(확정 4 개정 — 마스터 "꽉 채우면 답답해"). 강조색을 통째로 칠하던
+ * 것을 색 지정 막대와 같은 산식으로 내렸다: 20% 채움 + 왼쪽 3px 띠. 색을 정하면 `is-tinted` 가 그 색으로
+ * 바꿔 끼울 뿐 **모양은 같다** — 기본과 색 지정이 한 그림이라 설명할 것이 하나다.
+ *
+ * 섞는 상대가 `transparent` 가 아니라 배경색인 것이 핵심이다 — 반투명으로 두면 격자선과 오늘 틴트가
+ * 막대를 통과해 비쳐, 같은 상태의 막대가 오늘 열 위에서만 다른 색이 된다.
+ */
 .bases-plus-tl-bar {
 	position: absolute;
 	top: var(--size-4-1);
 	height: calc(var(--bases-table-row-height) - var(--size-4-2));
 	border-radius: var(--radius-s);
-	background-color: var(--interactive-accent);
+	background-color: color-mix(in oklch, var(--color-accent) 20%, var(--background-primary));
+	box-shadow: inset 3px 0 0 var(--color-accent);
 	cursor: grab;
 	/* 이름이 막대를 넘어 밖에 설 수 있어야 한다 — 트랙이 최종 경계다(C1). */
 	overflow: visible;
@@ -1499,11 +1717,8 @@
 }
 
 /*
- * 색을 켠 막대 — **콜아웃의 산식**이다(app.css:11290). 22px 막대라 10% 대신 20% 를 쓰고
- * 왼쪽 3px 띠로 막대의 무게를 남긴다(확정 8-1 A).
- *
- * 섞는 상대가 `transparent` 가 아니라 배경색인 것이 핵심이다 — 반투명으로 두면 격자선과 오늘 틴트가
- * 막대를 통과해 비쳐, 같은 상태의 막대가 오늘 열 위에서만 다른 색이 된다.
+ * 색이 정해진 막대 — **콜아웃의 산식**이다(app.css:11290). 22px 막대라 10% 대신 20% 를 쓴다(확정 8-1 A).
+ * 색은 `Color by` 가 정한 것일 수도, 기본 색일 수도 있다(1.1 공통-2).
  */
 .bases-plus-tl-bar.is-tinted {
 	background-color: color-mix(in oklch, var(--bases-plus-tl-color) 20%, var(--background-primary));
@@ -1539,8 +1754,9 @@
  * 이름 — 자리가 **하나뿐**이다. 막대 왼쪽(보이는 구간 기준)에서 시작해 넘치면 오른쪽으로 흘러나오고
  * 화면 오른쪽 끝에서 잘린다(확정 7-4). 이름을 두 자리에 그리지 않는 것이 이 규칙의 요점이다.
  *
- * 글자색은 막대의 오른쪽 끝을 경계로 갈린다(㉠). **글자를 두 번 그리는 것이 아니라** 그라디언트를
- * 글자 모양으로 잘라(`background-clip: text`) 한 요소·한 문자열로 두 색을 낸다.
+ * **글자색은 한 색이다**(확정 7-1 ㉠ 개정). 막대 경계에서 색을 가르던 그라디언트
+ * (`background-clip: text`)는 막대가 언제나 옅어지면서 결과가 늘 `--text-normal` 로 같아져 죽었다.
+ * 죽은 선언을 남기면 다음 사람이 그것으로 색을 고치려다 헛짚는다.
  */
 .bases-plus-tl-bar-label {
 	position: absolute;
@@ -1552,24 +1768,6 @@
 	white-space: nowrap;
 	pointer-events: none;
 	z-index: 1;
-	background-image: linear-gradient(
-		to right,
-		var(--text-on-accent) 0,
-		var(--text-on-accent) var(--bases-plus-tl-ink, 0px),
-		var(--text-normal) var(--bases-plus-tl-ink, 0px)
-	);
-	-webkit-background-clip: text;
-	background-clip: text;
-	color: transparent;
-}
-
-/*
- * 색을 켠 막대와 점 항목은 경계에서 색이 갈리지 않는다 — 채움이 옅거나(확정 8) 아예 막대가 없어
- * 글자가 처음부터 본문색이다(7-1 마지막 줄).
- */
-.bases-plus-tl-bar-label.is-tinted,
-.bases-plus-tl-bar-label.is-point {
-	background-image: none;
 	color: var(--text-normal);
 }
 
@@ -1652,6 +1850,35 @@
 		background-color: var(--background-modifier-hover);
 		color: var(--icon-color-hover);
 	}
+
+	/*
+	 * 못 쓰는 `+` 는 호버에도 반응하지 않는다 — 눌리는 것처럼 보이면 안 된다. 위 규칙이 코어의
+	 * 비활성 규칙보다 늦게 실려 이기므로(같은 명시도) 여기서 코어가 주던 모습으로 되돌린다.
+	 */
+	.bases-plus-view .bases-plus-group-add.is-disabled:hover {
+		background-color: unset;
+		color: var(--text-muted);
+	}
+}
+
+/*
+ * 그 그룹에 넣을 방법이 없을 때. 모습은 코어의 비활성 아이콘 그대로다 —
+ * 1.13.7 app.css 의 `.clickable-icon[aria-disabled='true']` 가 `background-color: unset;
+ * color: var(--text-muted); opacity: 0.4` 를 준다. 이유는 툴팁이 말한다.
+ *
+ * **다만 자리 규칙은 우리 것이 이겨야 한다.** 그 코어 규칙(0,2,0)이 우리 기본 `opacity: 0`(0,1,0)을
+ * 이겨 못 쓰는 `+` 가 헤딩마다 늘 반쯤 떠 있었다(호버 probe 실측: 호버 전 0.4). 클래스를 하나 더 얹어
+ * 되돌리고, 드러나는 것은 헤딩을 호버했을 때뿐이다.
+ */
+.bases-plus-view .bases-plus-group-add.is-disabled {
+	opacity: 0;
+	cursor: not-allowed;
+}
+
+/* 같은 명시도라 **순서로 이긴다** — 위의 감추기 다음에 와야 호버에서 드러난다. */
+.bases-plus-group-heading:hover .bases-plus-group-add.is-disabled,
+.bases-plus-group-add.is-disabled:focus-visible {
+	opacity: 0.4;
 }
 
 .bases-plus-group-add:focus-visible {
@@ -1673,12 +1900,76 @@
 	gap: var(--size-2-1);
 }
 
+/*
+ * 오늘 — **달력의 그 버튼과 같은 선언**이다(1.1 타임라인-5). 코어 버튼 기본 모습에 여백만 좁히는 것까지
+ * 똑같아서, 두 뷰를 나란히 놓아도 같은 단추로 읽힌다. 옆의 아이콘 도구들과 높이가 어긋나지 않는다.
+ */
+.bases-plus-view .bases-plus-tl-today-button {
+	padding: var(--size-2-1) var(--size-2-3);
+}
+
+/*
+ * 연관 파일 행(1.1 타임라인-1 골격 · F1). **부속물로 보여야 하는 것은 취향이 아니라 정합성 요구다** —
+ * 툴바 결과 수와 페이징은 연관 행을 세지 않으므로(쿼리 밖 파일이라 셀 수가 없다) 화면 행 수와 툴바
+ * 숫자가 어긋난다. 들여쓰기와 기본 접힘이 그 어긋남을 "부모에 딸린 것"으로 읽히게 한다.
+ */
+.bases-plus-tl-row.is-linked .bases-plus-cell:first-child {
+	/*
+	 * 부모 이름은 화살표 자리만큼 밀려 있다 — 연관 이름은 **그 자리 + 들여쓰기**에서 시작해야 실제로
+	 * 16px 들여쓴 것으로 보인다. 화살표 폭을 변수로 못 박아 두 자리가 함께 움직인다(안 그러면 아이콘
+	 * 크기가 테마마다 달라져 들여쓰기가 4px 로 줄었다 — probe 실측).
+	 *
+	 * **이름 칸에만** 준다. 연관 행도 윗줄과 같은 칸들을 갖게 됐고(발견 2) 나머지는 빈 칸이라 들여쓸 것이 없다.
+	 */
+	padding-inline-start: calc(var(--bases-plus-tl-link-gutter) + var(--size-4-4));
+}
+
+/*
+ * 막대는 부모와 같은 형태에 채도만 낮춘다 — 들여쓰기는 왼쪽 판에만 있고 트랙에는 없어서, 트랙에서
+ * 부모와 자식을 가르는 단서가 색뿐이다(F1).
+ */
+.bases-plus-tl-row.is-linked .bases-plus-tl-bar {
+	background-color: color-mix(in oklch, var(--color-accent) 10%, var(--background-primary));
+	box-shadow: inset 3px 0 0 color-mix(in oklch, var(--color-accent) 50%, transparent);
+}
+
+/*
+ * 점 항목(시작만 있거나 시작 = 종료)도 막대와 같은 뜻으로 채도만 낮춘다 — 연관 행 트랙이 쿼리 행과 같은 트랙이 되어
+ * 점이 다이아몬드로 서게 됐다. 막대처럼 배경색과 섞어 격자·오늘 틴트가 비치지 않게 한다.
+ */
+.bases-plus-tl-row.is-linked .bases-plus-tl-point {
+	background-color: color-mix(in oklch, var(--color-accent) 50%, var(--background-primary));
+}
+
+/*
+ * 접기 화살표 — 그룹 헤딩의 그것과 같은 어휘다. **폭을 못 박는다**: 아이콘의 자연 폭에 맡기면 테마마다
+ * 이름 시작점이 달라지고, 연관 행의 들여쓰기가 그만큼 흔들린다.
+ */
+.bases-plus-view {
+	--bases-plus-tl-link-gutter: var(--size-4-4);
+}
+
+.bases-plus-tl-link-toggle {
+	flex: 0 0 var(--bases-plus-tl-link-gutter);
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	cursor: var(--cursor, default);
+}
+
+/* 연관이 없는 행 — **그리지 않되 자리는 남긴다.** 빼면 있는 행과 없는 행의 이름이 어긋난다. */
+.bases-plus-tl-link-toggle.is-empty {
+	visibility: hidden;
+	pointer-events: none;
+}
+
 /* 페이저 버튼과 같은 선언이다 — 같은 성격(아이콘 하나짜리 도구)이라 같은 모습이어야 한다. */
 .bases-plus-view .bases-plus-tl-tool {
 	display: flex;
 	align-items: center;
 	justify-content: center;
 	height: auto;
+
 	padding: var(--size-2-2) var(--size-2-3);
 	border: 0;
 	border-radius: var(--clickable-icon-radius);
@@ -1801,6 +2092,15 @@
 	font-size: var(--bases-table-font-size);
 }
 
+/*
+ * 기본 색 줄(1.1 공통-2) — **목록 밖**이라 값이 많아 스크롤해도 남는다. 값 목록과 아래 선으로만
+ * 갈라 둔다: 값마다의 색과 기본 색은 같은 종류의 결정이라 다른 어휘를 새로 만들 이유가 없다.
+ */
+.bases-plus-bar-color-default {
+	flex: 0 0 auto;
+	border-bottom: var(--border-width) solid var(--background-modifier-border);
+}
+
 .bases-plus-bar-color-label {
 	min-width: 0;
 	overflow: hidden;
@@ -1831,6 +2131,49 @@
 }
 
 .bases-plus-modal .bases-plus-bar-color-swatch.is-selected {
+	box-shadow: 0 0 0 2px var(--background-primary), 0 0 0 3px var(--text-normal);
+}
+
+/*
+ * 직접 고르는 색(1.1 공통-3) — 코어 `ColorComponent` 의 `input[type=color]` 을 그대로 쓰고 **치수만**
+ * 낮춘다. 코어가 색 입력의 크기를 `--swatch-*` 변수로 잡으므로(app.css:8481) 그 변수를 이 자리에서
+ * 다시 정의하면 코어 선언을 이기지 않고도 팔레트 스와치(14px)와 같은 크기로 선다.
+ *
+ * 안쪽 여백만 우리가 지운다 — 코어의 2px 여백을 두면 색 네모가 14px 이 아니라 10px 이 되어 옆의
+ * 스와치와 크기가 어긋난다.
+ */
+.bases-plus-bar-color-custom {
+	display: inline-flex;
+	border-radius: 3px;
+	--swatch-height: 14px;
+	--swatch-width: 14px;
+	--swatch-radius: 3px;
+	/*
+	 * 코어 기본 테두리(`--mono-100` 15%)는 **다크에서 검정 씨앗 값 위에 거의 안 보인다** — 아직 색을
+	 * 안 고른 칸이 배경에 녹아 사라진다. 경계선 토큰으로 바꾸면 라이트·다크 둘 다에서 칸이 남는다.
+	 */
+	--swatch-shadow: inset 0 0 0 1px var(--background-modifier-border);
+	/*
+	 * **팔레트와 사이를 벌리고 선을 하나 세운다.** 아직 고른 색이 없으면 이 칸이 검정으로 그려져
+	 * (코어 캔버스 색 선택기와 같은 씨앗 값) 그냥 두면 "열째 색 = 검정" 으로 읽힌다 — 첫 캡처에서
+	 * 실제로 그렇게 보였다. 선이 "여기부터는 다른 종류" 를 말한다.
+	 */
+	margin-inline-start: var(--size-4-2);
+	padding-inline-start: var(--size-4-2);
+	border-inline-start: var(--border-width) solid var(--background-modifier-border);
+}
+
+.bases-plus-modal .bases-plus-bar-color-custom input[type="color"] {
+	width: 14px;
+	padding: 0;
+}
+
+.bases-plus-modal .bases-plus-bar-color-custom input[type="color"]::-webkit-color-swatch-wrapper {
+	padding: 0;
+}
+
+/* 고른 표시는 스와치와 같은 두 겹 링이다 — 색 네모 자체에 걸면 코어 그림자 선언과 자리를 다툰다. */
+.bases-plus-bar-color-custom.is-selected {
 	box-shadow: 0 0 0 2px var(--background-primary), 0 0 0 3px var(--text-normal);
 }
 
@@ -2297,9 +2640,21 @@
 	grid-template-columns: minmax(0, 1fr);
 }
 
-/* 줄은 그리드의 두 칸을 쓰는 논리 단위라 자기 상자를 갖지 않는다(`display: contents`). */
+/*
+ * 줄은 그리드의 두 칸을 **그대로 물려받는 서브그리드**다 — 이름·값이 바깥 그리드의 열에 서므로 줄마다 값이
+ * 같은 x 에서 시작한다(위 2차 10번). 전에는 줄 상자를 없애는 `contents` 표시 값으로 같은 효과를 냈는데,
+ * 옵시디언 제출 검사가 그것을 "부분 지원"으로 잡는다(caniuse: 크로미움 전 판에서 접근성 트리 결함으로 partial).
+ * `subgrid` 는 크로미움 117 부터 완전 지원이고 옵시디언 1.11 이 크로미움 142 다.
+ *
+ * baseline 정렬은 줄 안에서 다시 건다 — 서브그리드의 칸은 바깥이 아니라 이 상자의 `align-items` 를 따른다.
+ * 열 간격은 서브그리드가 바깥 것을 물려받아 그대로다. 값만 보는 방식에서는 바깥이 한 열이라 줄도 한 열이다.
+ */
 .bases-plus-cal-item-prop {
-	display: contents;
+	grid-column: 1 / -1;
+	display: grid;
+	grid-template-columns: subgrid;
+	align-items: baseline;
+	min-width: 0;
 }
 
 /*
@@ -2375,6 +2730,7 @@
 
 /* 제목 앞 체크박스와 값 알약 — 최소 골격이라 글리프·글자만으로 세운다(1차 요청 ⑩). */
 .bases-plus-view .bases-plus-cal-check-box,
+.bases-plus-view .bases-plus-cal-lead-pill,
 .bases-plus-view .bases-plus-cal-item-pill {
 	flex: 0 0 auto;
 	height: auto;
@@ -2388,7 +2744,17 @@
 	cursor: var(--cursor, default);
 }
 
+/*
+ * 알약은 `<button>` 이라 코어가 `display: inline-flex; justify-content: center` 를 준다
+ * (1.13.7 app.css:7199-7218). 그대로 두면 글자가 **익명 flex 항목**이 되어
+ * `text-overflow: ellipsis` 가 아무 일도 하지 않고(말줄임 없이 그냥 잘린다) 가운데로 몰린다.
+ * 바로 옆 제목이 같은 이유로 잘렸던 것을 이미 한 번 잡았는데(위 `.bases-plus-cal-item-text` 주석)
+ * 알약만 그 수정을 못 받았다 — `display` 를 덮어야 나머지 선언이 산다.
+ */
+.bases-plus-view .bases-plus-cal-lead-pill,
 .bases-plus-view .bases-plus-cal-item-pill {
+	display: block;
+	text-align: start;
 	max-width: 40%;
 	background-color: color-mix(in oklch, var(--text-normal) 12%, transparent);
 	white-space: nowrap;
@@ -2396,8 +2762,31 @@
 	text-overflow: ellipsis;
 }
 
+/*
+ * 진행중이라 **오늘까지 늘린** 끝(1.1 달력-6). 그 끝은 사용자가 정한 값이 아니라 우리가 그린 자리라
+ * 점선으로 구분하고(끌 수 있는 끝이 아니라는 뜻) 모서리를 각지게 둔다 — 주 경계에서 끊긴 조각과 같은
+ * 어휘다. 달력 칩과 타임라인 막대가 **같은 규칙·같은 모습**이다.
+ *
+ * 테두리가 상자를 넓히지 않는다 — 막대는 `box-sizing: border-box` 이고 칩은 안쪽 여백이 그만큼 준다.
+ */
+.bases-plus-view .bases-plus-cal-item.is-open-ended,
+.bases-plus-view .bases-plus-tl-bar.is-open-ended {
+	border-inline-end: var(--border-width) dashed var(--text-muted);
+	border-start-end-radius: 0;
+	border-end-end-radius: 0;
+}
+
+/*
+ * 제목 앞 알약(1.1 달력-5)은 **폭 상한만 좁다** — 제목 줄은 왼쪽·제목·오른쪽 셋이 한 줄을 나누므로,
+ * 왼쪽이 40% 를 먹으면 제목이 통째로 사라진다.
+ */
+.bases-plus-view .bases-plus-cal-lead-pill {
+	max-width: 30%;
+}
+
 @media (hover: hover) {
 	.bases-plus-view .bases-plus-cal-check-box:hover,
+	.bases-plus-view .bases-plus-cal-lead-pill:hover,
 	.bases-plus-view .bases-plus-cal-item-pill:hover {
 		background-color: color-mix(in oklch, var(--text-normal) 25%, transparent);
 	}
@@ -2661,6 +3050,17 @@
 	min-height: calc(var(--bases-table-row-height) * 6);
 }
 
+/*
+ * 높이를 직접 정한 플롯(1.1 그래프-1). **`height` 만으로는 안 된다** — 세로 flex 항목이라 `flex-grow: 1`
+ * 이 남는 자리를 도로 먹어 지정한 값이 하한처럼만 동작한다. 자람을 끄고 기본 하한도 함께 푼다:
+ * 사용자가 6줄보다 낮게 적었으면 그 값이 정답이고, 눈금은 높이에 맞춰 알아서 준다.
+ */
+.bases-plus-graph-plot.is-sized {
+	flex: 0 0 auto;
+	height: var(--bases-plus-graph-height, auto);
+	min-height: 0;
+}
+
 .bases-plus-graph-canvas,
 .bases-plus-graph-dots {
 	position: absolute;
@@ -2753,4 +3153,206 @@
 	.bases-plus-graph-dots.is-hover-only .bases-plus-graph-dot:hover {
 		opacity: 1;
 	}
+}
+
+/* ── 칸반 (1.1 신규-1) ───────────────────────────────────────────────────────────────
+ *
+ * 새로 그리는 상자는 **열 하나뿐**이다(칸반 기준 결론). 열 머리는 표 그룹 헤딩의 클래스를,
+ * 카드 상자는 네이티브 카드 뷰의 토큰(`--bases-cards-*`)을, 카드 안 속성 줄은 달력 칩의 클래스를
+ * 그대로 쓴다 — 클래스가 같으면 스타일 규칙이 하나라 화면이 저절로 같아진다.
+ */
+
+.bases-plus-view.is-kanban {
+	/*
+	 * 열 폭은 옵시디언의 읽기 좋은 줄 길이(`--file-line-width` 700px)에 셋이 들어가는 값이다
+	 * (8 + 220×3 + 8×2 + 8 = 692). 토큰이 없는 자리라 변수로 노출해 CSS 스니펫으로 바꿀 길을 둔다.
+	 */
+	--bases-plus-kb-col-width: 220px;
+}
+
+/* 보드는 가로로 넘치고 그 스크롤은 코어 `.bases-view` 가 준다 — 우리가 만들지 않는다(A3). */
+.bases-plus-kb-board {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--size-4-2);
+	position: relative;
+	padding: var(--size-4-2);
+}
+
+.bases-plus-kb-column {
+	display: flex;
+	flex-direction: column;
+	flex: 0 0 auto;
+	width: var(--bases-plus-kb-col-width);
+	/* 뷰가 열 하나보다 좁으면 열이 뷰 폭에 맞춘다 — 카드가 잘려 읽히지 않는 것보다 낫다(B2). */
+	max-width: 100%;
+	border-radius: var(--radius-m);
+	background-color: var(--background-primary-alt);
+}
+
+/*
+ * 놓을 자리인 열. `--background-modifier-hover` 를 쓰지 않는 이유는 그 색이 "마우스가 여기 있다"로만
+ * 읽히는데 지금 말해야 하는 것은 "놓으면 여기로 간다"이기 때문이다(D2).
+ */
+.bases-plus-kb-column.is-drop-target {
+	background-color: color-mix(in oklch, var(--interactive-accent) 8%, var(--background-primary-alt));
+}
+
+/* 머리는 `sticky` 라 배경이 있어야 카드가 이 줄 밑으로 비치지 않는다(B1). */
+.bases-plus-kb-colhead {
+	display: flex;
+	align-items: center;
+	/* 값과 개수 사이 4px — `--size-2-1` 은 2px 이라 표 헤딩보다 붙어 보였다(실측 2px). */
+	gap: var(--size-2-2);
+	position: sticky;
+	top: 0;
+	z-index: 1;
+	height: var(--header-height);
+	padding-inline: var(--size-4-2);
+	border-start-start-radius: var(--radius-m);
+	border-start-end-radius: var(--radius-m);
+	background-color: var(--background-primary-alt);
+	box-shadow: 0 var(--border-width) 0 var(--bases-table-border-color);
+}
+
+.bases-plus-kb-spacer {
+	flex: 1 1 auto;
+}
+
+/*
+ * `+` 는 **항상 보인다**(B1·확정 9). 표·타임라인이 호버로 감춘 것은 헤딩이 세로로 쌓여 줄줄이
+ * 늘어서기 때문인데, 칸반은 열마다 하나씩 나란해 그 조건이 없다. `hover: none` 인 모바일에서
+ * 영영 안 드러나는 문제도 함께 피한다.
+ */
+.bases-plus-view.is-kanban .bases-plus-group-add {
+	opacity: 1;
+}
+
+/*
+ * 이 열만 못 넣는 `+`(그룹 대상 속성이 폴더인 수식 보드에서 노트가 없어 넣을 폴더를 모르는 열)는 코어의 비활성 아이콘처럼
+ * 흐리다(`.clickable-icon[aria-disabled='true']` 의 0.4). 위 규칙(0,3,0)이 표의 비활성 규칙과 코어 규칙을 모두 이겨
+ * 비활성 `+` 가 또렷이 서 있었다(실브라우저 computed opacity 1) — 클래스를 하나 더 얹어(0,4,0) 되돌린다.
+ */
+.bases-plus-view.is-kanban .bases-plus-group-add.is-disabled {
+	opacity: 0.4;
+}
+
+.bases-plus-kb-cards {
+	display: flex;
+	flex-direction: column;
+	gap: var(--size-4-2);
+	padding: var(--size-4-2);
+	/* 빈 열도 카드 한 장 높이의 자리를 남긴다 — 문구는 넣지 않는다(B3). */
+	min-height: 60px;
+}
+
+/*
+ * 카드 상자는 **네이티브 Bases 카드 뷰의 것**이다(1.13.7 app.css `.bases-cards-item`).
+ * 같은 볼트에서 네이티브 카드 뷰와 우리 칸반을 함께 쓸 때 카드가 서로 달라 보이면 안 된다.
+ * 테두리가 border 가 아니라 `box-shadow` 라는 점이 아래 색 규칙에 걸린다.
+ */
+.bases-plus-kb-card {
+	display: flex;
+	flex-direction: column;
+	gap: var(--size-2-1);
+	position: relative;
+	padding: var(--size-4-2);
+	border-radius: var(--bases-cards-radius);
+	background-color: var(--bases-cards-background);
+	box-shadow: var(--bases-cards-shadow);
+	color: var(--text-normal);
+	cursor: var(--cursor-link);
+	user-select: none;
+	overflow: hidden;
+}
+
+/* 잠긴 화면(수식 그룹에 옵션 미지정)에서는 잡을 수 없다는 것이 손을 대기 전에 읽힌다(D3). */
+.bases-plus-kb-card.is-locked {
+	cursor: var(--cursor, default);
+}
+
+@media (hover: hover) {
+	.bases-plus-kb-card:hover {
+		box-shadow: var(--bases-cards-shadow-hover);
+	}
+}
+
+/*
+ * 색을 켠 카드 — 달력 칩 산식 그대로다(옅은 채움 + 왼쪽 3px 띠). 띠를 얹을 때 **링을 함께 적어야 한다** —
+ * 카드의 테두리가 box-shadow 라 띠만 쓰면 링이 통째로 지워진다(달력 칩에는 링이 없어 이 함정이 없었다).
+ */
+.bases-plus-kb-card.is-tinted {
+	background-color: color-mix(in oklch, var(--bases-plus-kb-color) 20%, var(--background-primary));
+}
+
+.bases-plus-kb-card.is-band {
+	box-shadow: inset 3px 0 0 var(--bases-plus-kb-color), var(--bases-cards-shadow);
+}
+
+/* 끌리는 카드는 **제자리에 남고 물든다**. 지우면 그 열이 줄어들어 다른 열 카드가 튄다(C3). */
+.bases-plus-kb-card.is-being-dragged {
+	background-color: var(--background-modifier-hover);
+}
+
+.bases-plus-kb-card-head {
+	display: flex;
+	align-items: flex-start;
+	gap: var(--size-2-1);
+}
+
+/*
+ * 제목은 **두 줄까지 접힌다**(C2). 220px 열에서 15px 제목은 한 줄에 14자 남짓이라 한 줄 말줄임이면
+ * 그 카드가 무엇인지 모른다. 세 줄부터는 카드 높이가 들쭉날쭉해져 열이 길어진다.
+ */
+.bases-plus-kb-card-title {
+	flex: 1 1 auto;
+	min-width: 0;
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+	line-height: var(--line-height-tight);
+	display: -webkit-box;
+	-webkit-line-clamp: 2;
+	-webkit-box-orient: vertical;
+	overflow: hidden;
+}
+
+/* 제목 앞 체크박스는 **제목 글꼴 크기를 따른다** — 12px 글리프는 15px 제목 옆에서 작아 보인다(I3). */
+.bases-plus-view.is-kanban .bases-plus-cal-check-box {
+	font-size: var(--font-ui-medium);
+}
+
+/*
+ * 값 알약은 제목 줄 **오른쪽 끝**이다(C2). 제목 뒤에 붙이면 제목 길이에 따라 카드마다 자리가 흔들려
+ * 열 안에서 같은 성격의 값이 세로로 정렬되지 않는다.
+ */
+.bases-plus-view.is-kanban .bases-plus-cal-item-pill {
+	margin-inline-start: auto;
+}
+
+/*
+ * 카드 안의 축은 하나다 — 달력의 12px 들여쓰기를 0 으로 되돌린다(C2). 카드는 테두리가 경계를 이미
+ * 그리므로 소속을 자리로 표시할 이유가 없고, 들여쓰기를 빼면 값 자리가 12px 넓어진다.
+ */
+.bases-plus-kb-card-props {
+	padding-inline-start: 0;
+}
+
+/* 열 바닥 — 배경도 선도 주지 않는다. 열이 이미 상자라 그 안에서 또 선을 그으면 상자 안에 상자가 된다(B4). */
+.bases-plus-kb-colfoot {
+	display: flex;
+	align-items: center;
+	padding: var(--size-2-2);
+}
+
+.bases-plus-kb-colfoot.is-paged {
+	padding: var(--size-2-1);
+}
+
+/*
+ * 드롭 표시자는 보드에 하나이고 **대상 열의 카드 폭**만큼만 선다(D2). 공통 규칙이 `inset-inline: 0` 로
+ * 부모 전체를 채우므로, 자리는 뷰가 커스텀 속성으로 넣고 여기서 읽는다.
+ */
+.bases-plus-kb-board .bases-plus-drop-indicator {
+	inset-inline: var(--bases-plus-kb-drop-left, 0) auto;
+	width: var(--bases-plus-kb-drop-width, 100%);
 }

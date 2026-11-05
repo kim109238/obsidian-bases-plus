@@ -1,4 +1,4 @@
-import { Menu, TFile, setIcon } from 'obsidian';
+import { LinkValue, Menu, Notice, TFile, setIcon, setTooltip } from 'obsidian';
 import type {
 	BasesAllOptions,
 	BasesEntry,
@@ -16,21 +16,36 @@ import type { PlusGroupHeading, PlusRow, PlusTableHost } from './tableView';
 import type { PagerState, RowPlan } from './rowPlan';
 import { addOpenItem, openTarget } from '../shared/openTarget';
 import {
+	dateCellKind,
+	focusDateInput,
 	isEditableProperty,
 	readEditableValue,
 	registeredPropertyType,
+	renderDateCell,
 	writeValue,
 } from './cellEditor';
 import { collectValues } from './valueOrder';
+// 진행중 판정은 달력과 **같은 규칙·같은 키**를 쓴다(1.1 달력-6).
+import {
+	IN_PROGRESS_PROPERTY_KEY,
+	IN_PROGRESS_VALUE_KEY,
+	readInProgressRule,
+	resolveEnd,
+} from '../shared/inProgress';
 import {
 	BAR_COLORS_KEY,
 	COLOR_BY_KEY,
+	DEFAULT_COLOR_KEY,
+	barColorCss,
 	barColorFor,
 	openBarColorModal,
 	readBarColors,
+	readDefaultColor,
 	resolveBarColors,
 	saveBarColors,
+	saveDefaultColor,
 } from './barColors';
+import type { BarColor } from './barColors';
 import {
 	ZOOM_LEVELS,
 	addUnits,
@@ -41,6 +56,7 @@ import {
 	dateAt,
 	screenLanguage,
 	startOfUnit,
+	weekBandsOf,
 	weekStartFor,
 	xOf,
 	zoomLevelOf,
@@ -66,6 +82,13 @@ const END_DATE_KEY = 'endDate';
  */
 const BAR_LABEL_KEY = 'barLabel';
 /**
+ * 연관 파일(1.1 타임라인-1 · 2026-08-08 취소분의 골격 재도입). 기본 꺼짐이라 쓰던 base 는 안 바뀐다.
+ *
+ * 이번 카드가 그때 확정과 다른 두 곳 — 범위는 **아웃링크만**(백링크는 나중에 값 하나 더 붙일 자리),
+ * 중복은 **허용**(쿼리 행으로 이미 있는 파일도 연관으로 또 보인다).
+ */
+const SHOW_OUTLINKS_KEY = 'showOutlinks';
+/**
  * 값 사이 구분자. 쉼표를 쓰지 않는 이유는 **목록 값이 이미 쉼표로 이어지기** 때문이다 —
  * `태그1, 태그2 · 진행중` 처럼 갈라져야 어디까지가 한 속성인지 읽힌다.
  */
@@ -84,6 +107,11 @@ const MIN_BAR_WIDTH = 6;
 const LABEL_INSET = 8;
 /** 움직인 거리가 이보다 작으면 클릭, 넘으면 드래그다(확정 5). */
 const DRAG_THRESHOLD = 3;
+/**
+ * 툴팁 지연. 코어 기본값은 1초이고 `0` 은 조용히 그 기본값으로 되돌아간다 — 공개 경로로 낼 수 있는
+ * 가장 빠른 값이 1 이다(측정과 근거는 `graphView.ts` 의 같은 상수 주석에 있다).
+ */
+const TOOLTIP_DELAY = 1;
 
 const NOTICE_NEEDS_START = 'Choose a start date property to draw the timeline.';
 // 안내 문구는 화면에 붙는 자리(`syncNoticeEl`)에서 옮긴다 — 여기서는 원문 그대로 둔다.
@@ -102,14 +130,14 @@ interface TimelineTrack {
 	/** 행의 세로 자리. 스크롤 중에 **보이는 행만** 다시 계산하려고 갱신 때 한 번 잰다(확정 7-4). */
 	top: number;
 	active: boolean;
-	/** 색을 켠 막대는 경계에서 글자색이 갈리지 않는다 — 채움이 옅고 글자가 이미 본문색이다(7-1). */
-	tinted: boolean;
 	/** 막대 위에 쓸 글자. 기본은 파일 이름이고 `Bar label` 옵션이 정하면 그 속성 값이다. */
 	label: string;
 	file: TFile | null;
 	start: Date | null;
 	end: Date | null;
 	point: boolean;
+	/** 종료 값이 없어 오늘까지 늘린 막대인가(1.1 달력-6) — 점선·손잡이 감춤이 이 값을 따른다. */
+	extended: boolean;
 }
 
 /** 이번 갱신에 막대 하나가 알아야 할 전부. 트랙 요소와 값이 여기서 만나 DOM 에 붙는다. */
@@ -120,6 +148,8 @@ interface BarRow {
 	label: string;
 	start: Date | null;
 	end: Date | null;
+	/** 종료 값이 없어 **오늘까지 늘린** 막대인가(1.1 달력-6). 그 끝에는 손잡이를 두지 않고 점선으로 구분한다. */
+	extended: boolean;
 }
 
 type GestureKind = 'move' | 'start' | 'end';
@@ -145,6 +175,60 @@ interface DividerGesture {
 	moved: boolean;
 }
 
+/** 연관 행 하나(1.1 타임라인-1 골격). 쿼리 밖 파일이라 `BasesEntry` 도 `PlusRow` 도 아니다. */
+interface LinkedRow {
+	el: HTMLElement;
+	labelEl: HTMLElement;
+	/**
+	 * 왼쪽 판의 칸들 — **윗줄과 같은 개수·같은 폭**으로 선다(마스터 1.1 확인 발견 2). 첫 칸이 이름이고
+	 * 나머지는 빈 칸이다. 한 칸으로 두면 칸 경계선이 이 줄에서만 끊긴다.
+	 */
+	cells: HTMLElement[];
+	valueEl: HTMLElement;
+	/**
+	 * 막대 트랙 — **쿼리 행과 같은 트랙**이다(`createTrack`). 그래서 끌어 옮기기·양끝 늘이기·점 늘이기가 같은
+	 * 코드로 돈다. 쿼리 행 트랙(`this.tracks`)은 행 풀과 짝이라 여기에 따로 둔다.
+	 */
+	track: TimelineTrack;
+	/** 칸마다 지금 그린 날짜 입력(없으면 null). 칸 빈자리를 누르면 이것에 포커스를 준다(표와 같은 동작). */
+	dateInputs: (HTMLElement | null)[];
+	/** 포커스가 있는 날짜 칸 — 그동안 그 칸을 다시 그리지 않는다(치던 값·열린 달력이 사라지지 않게). */
+	focusedCell: number;
+	/** 이번 화면에 붙어 있는가. 풀은 id 로 남겨 두고(아래 `sweepLinkedRows`) 붙은 줄만 막대·라벨을 갱신한다. */
+	attached: boolean;
+	/** 칸 폭을 베껴 오는 부모 행. 행 풀이 자리 기준이라 갱신마다 다시 잡는다. */
+	parent: PlusRow | null;
+	/** 부모 경로 + 자식 경로. 중복 허용이라 자식 경로 하나로는 줄을 못 가린다. */
+	id: string;
+}
+
+/** 연관 행 id — 줄바꿈은 파일 경로에 못 들어가는 문자라 구분자로 안전하다. */
+function linkedIdOf(parent: TFile, child: TFile): string {
+	return `${parent.path}\n${child.path}`;
+}
+
+function childPathOf(id: string): string {
+	const at = id.indexOf('\n');
+
+	return at === -1 ? id : id.slice(at + 1);
+}
+
+/**
+ * 날짜 꼴 원문 — 코어가 날짜 값으로 만드는 `YYYY-MM-DD`(뒤에 시각이 붙을 수 있다). 연관 행 칸이 날짜 칸인지
+ * 가를 때 값 타입 대신 쓴다(`dateCellKind` 가 받는 값 타입 자리).
+ */
+const DATE_TEXT = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?)?$/;
+
+/** 프론트매터에서 그 속성의 값을 문자열로. 속성 id 는 `note.시작` 처럼 오므로 접두사를 뗀다. */
+function readFrontmatterText(front: Record<string, unknown>, property: BasesPropertyId | null): string {
+	if (!property) return '';
+
+	const key = property.slice(property.indexOf('.') + 1);
+	const raw = front[key];
+
+	return typeof raw === 'string' || typeof raw === 'number' ? String(raw) : '';
+}
+
 /**
  * 타임라인 — **왼쪽은 확정된 표 그 자체**이고 오른쪽 시간 트랙만 새로 그린다(디자인 결론).
  *
@@ -161,9 +245,29 @@ export class PlusTimelineView extends PlusTableView {
 	private readonly axisEl: HTMLElement;
 	private readonly toolsEl: HTMLElement;
 	private readonly unitLabelEl: HTMLElement;
-	private readonly colorButtonEl: HTMLElement;
 	private readonly addButtonEl: HTMLElement;
 	private readonly tierEls: HTMLElement[] = [];
+	/**
+	 * 연관 행 풀 — **id(부모 경로 + 자식 경로) 기준**이다. 중복을 허용해 같은 파일이 여러 줄에 뜨므로
+	 * 경로 하나로는 줄을 못 가린다. 자리 기준 풀은 부모를 접고 펼 때마다 자리가 밀린다.
+	 */
+	private readonly linkedRows = new Map<string, LinkedRow>();
+	/** 이번 갱신에 실제로 쓰인 연관 행 id. 갱신 끝에 여기 없는 줄을 걷어낸다. */
+	private readonly usedLinkIds = new Set<string>();
+	/** 부모 행 → 접기 화살표. 행 요소는 자리 기준 풀이라 요소를 키로 잡는다. */
+	private readonly linkToggles = new Map<PlusRow, HTMLElement>();
+	/**
+	 * 펼친 부모의 경로. **저장하지 않는다** — 보고 있는 상태이지 뷰 설정이 아니다(그래프의 감춘 시리즈·
+	 * 달력의 `+N` 펼침과 같은 판단).
+	 *
+	 * 2026-08-08 취소의 유력한 원인이 이 자리다: 그때 설계(F3)는 펼침을 뷰 설정에 저장했는데, **임베드에서
+	 * 뷰 설정 저장은 호스트 노트의 코드블록 텍스트를 고치는 일**이라(1.13.4 실측) 화살표를 누를 때마다
+	 * 노트가 바뀌고 그 코드블록이 다시 그려진다 — 접기가 "동작하지 않는" 것으로 보인다. 메모리에 두면
+	 * 그 통로 자체가 없다.
+	 */
+	private readonly expandedLinks = new Set<string>();
+	/** 헤딩 요소 → 그 그룹의 `+`. 헤딩 자체는 표가 만들고 재사용하므로 자리를 따로 기억한다. */
+	private readonly addEls = new Map<HTMLElement, HTMLElement>();
 	/** `this.rows` 와 같은 순서로 쌓인다 — 행 하나가 트랙 하나를 갖는다. */
 	private readonly tracks: TimelineTrack[] = [];
 	private range: AxisRange | null = null;
@@ -171,8 +275,6 @@ export class PlusTimelineView extends PlusTableView {
 	private bar: BarGesture | null = null;
 	private divider: DividerGesture | null = null;
 	private scrollFrame = 0;
-	private folderWatch: EventRef | null = null;
-	private folderTimer = 0;
 
 	constructor(controller: QueryController, containerEl: HTMLElement, host: PlusTableHost) {
 		super(controller, containerEl, host);
@@ -207,8 +309,23 @@ export class PlusTimelineView extends PlusTableView {
 			this.openZoomMenu(evt);
 		});
 		this.createTool('lucide-zoom-in', t('Zoom in'), () => this.zoom(-1));
-		this.createTool('lucide-crosshair', t('Today'), () => this.scrollToToday());
-		this.colorButtonEl = this.createTool('lucide-palette', t('Bar colors'), () => this.openBarColors());
+		/*
+		 * 오늘 — **달력과 같은 글자 버튼**이다(1.1 타임라인-5). 예전에는 십자선 아이콘이라
+		 * 마스터가 못 찾았다. 클래스도 달력의 그것을 그대로 쓴다: 두 뷰의 같은 기능이 같은 모습이어야 한다.
+		 */
+		const todayEl = this.toolsEl.createEl('button', {
+			// `bases-plus-tl-today` 는 쓰지 않는다 — 예전 오늘 **틴트 요소**의 이름이라 "그 요소가 없다"를
+			// 지키는 검사([42])가 이 버튼을 그것으로 오인한다. 없앤 이름은 되쓰지 않는다.
+			cls: 'bases-plus-group-more bases-plus-tl-today-button',
+			text: t('Today'),
+			attr: { type: 'button' },
+		});
+		this.registerDomEvent(todayEl, 'click', (evt) => {
+			evt.preventDefault();
+			this.scrollToToday();
+		});
+		// 색 단추는 늘 선다 — `Color by` 가 비어도 기본 색을 고를 자리가 이 대화상자뿐이다(1.1 공통-2).
+		this.createTool('lucide-palette', t('Bar colors'), () => this.openBarColors());
 		this.addButtonEl = this.createTool('lucide-plus', t('New item'), () => void this.addItem(null));
 
 		this.registerDomEvent(this.dividerEl, 'pointerdown', (evt) => this.onDividerStart(evt));
@@ -224,13 +341,12 @@ export class PlusTimelineView extends PlusTableView {
 
 	onunload(): void {
 		this.cancelBar();
-		this.disarmFolderMove();
+		// 폴더 감시 해제는 표(부모)가 맡는다 — 항목 추가가 그쪽으로 올라갔다(공통-4).
 		super.onunload();
 	}
 
 	/**
-	 * 계획은 표가 세운다. 여기서 더하는 것은 둘뿐이다 — 날짜 속성이 없을 때의 안내 띠와,
-	 * **이번 갱신에 쓸 연관 파일 목록**(행을 붙이는 도중에 필요해 미리 채운다).
+	 * 계획은 표가 세운다. 여기서 더하는 것은 날짜 속성이 없을 때의 안내 띠뿐이다.
 	 */
 	protected buildPlan(): RowPlan {
 		const plan = super.buildPlan();
@@ -275,17 +391,8 @@ export class PlusTimelineView extends PlusTableView {
 		const tailEl = heading.el.createDiv({ cls: 'bases-plus-tl-group-tail' });
 		tailEl.appendChild(heading.countEl);
 
-		const addEl = tailEl.createDiv({ cls: 'bases-plus-group-add clickable-icon' });
-		setIcon(addEl, 'lucide-plus');
-		addEl.setAttr('role', 'button');
-		addEl.setAttr('tabindex', '0');
-		addEl.setAttr('aria-label', t('New item'));
-
-		this.registerDomEvent(addEl, 'click', (evt) => {
-			evt.preventDefault();
-			evt.stopPropagation();
-			void this.addItem(heading.groupId);
-		});
+		// `+` 자체는 표(부모)가 만든다 — 여기서는 그 요소를 오른쪽 상자로 옮겨 붙이기만 한다(공통-4).
+		tailEl.appendChild(heading.addEl);
 
 		return heading;
 	}
@@ -302,8 +409,18 @@ export class PlusTimelineView extends PlusTableView {
 		const weekStart = weekStartFor(locale);
 
 		this.labelWidth = this.readLabelWidth();
+		// 헤딩은 이 시점에 그룹 값을 갖는다 — `+` 를 쓸 수 있는지는 그 값으로만 정해진다.
+		this.syncGroupAdd();
 
 		const rows = this.collectBars(startProperty, endProperty);
+		/*
+		 * 지금 **펼쳐져 붙은** 연관 행의 날짜도 축 범위에 넣는다. 빼면 쿼리 행 날짜 밖의 연관 막대가
+		 * 축 밖에 선다 — 부모가 2026-08 · 자식이 2025-03 이면 left 가 −16768px 이었다. 끌기가 들어와 체감이 커졌다.
+		 * 기준은 접힌 그룹을 범위에서 뺀 규칙과 같은 **보이는 줄만**이다 — 접힌 부모의 연관 날짜는 축을 늘리지 않는다.
+		 * 축 끝에 붙여 그리는 길은 고르지 않았다: 막대가 실제 날짜가 아닌 자리에 서고, 그것을 끌면 엉뚱한 날짜가 써진다.
+		 */
+		const linkedBars = this.collectLinkedBars(startProperty, endProperty);
+		const previous = this.range;
 		/*
 		 * 축은 **데이터가 요구하는 길이와 화면이 요구하는 길이 중 긴 쪽**이다. 짧으면 오른쪽에 격자도
 		 * 행 선도 없는 빈 띠가 남는데, 임베드에서는 폭이 좁아 안 보이고 base 를 직접 열었을 때만 드러난다
@@ -311,16 +428,35 @@ export class PlusTimelineView extends PlusTableView {
 		 */
 		const trackWidth = Math.max(0, numberOf(this.scrollEl, 'clientWidth') - this.labelWidth);
 		const fillUnits = trackWidth > 0 ? trackWidth / level.width + 1 : 0;
-		const range = buildRange(datesOf(rows), level, weekStart, today, fillUnits);
+		const range = buildRange(datesOf(rows.concat(linkedBars)), level, weekStart, today, fillUnits);
 		this.range = range;
 
 		this.applyMetrics(range);
 		this.syncAxis(buildTiers(range, today, locale));
 		this.syncToday(range, today);
-		this.syncBars(rows, range, startProperty);
+		this.syncWeekBands(range);
+		// 연관 행 막대는 축이 선 뒤라야 자리를 안다. 정리는 그 다음이다(안 쓰인 줄을 걷어낸다).
+		this.sweepLinkedRows();
+		// 연관 막대도 **같은 칠하기**다 — 점·막대 갈림, 손잡이, 자리 계산이 쿼리 행과 한 길이다.
+		this.syncBars(rows.concat(linkedBars), range, startProperty);
 		this.syncTools(level);
 		this.measureRows();
+		this.keepViewOnOriginShift(previous, range);
 		this.updateLabels();
+	}
+
+	/**
+	 * 축 원점이 옮겨졌으면 **보던 날짜를 그 자리에 둔다**. 연관 행을 펼쳐 이른 날짜가 들어오면 원점이
+	 * 앞으로 당겨지고, 그대로 두면 같은 스크롤 위치에 다른 날짜가 와서 화면이 통째로 밀려 보인다. 접어서 원점이 뒤로
+	 * 가면 반대로 당긴다(0 아래로는 안 간다). 배율이 바뀐 갱신은 손대지 않는다 — 확대·축소는 자기 기준점을 따로 잡는다.
+	 */
+	private keepViewOnOriginShift(previous: AxisRange | null, range: AxisRange): void {
+		if (!previous || previous.unit !== range.unit || previous.width !== range.width) return;
+
+		const shift = xOf(range, previous.origin);
+		if (shift === 0) return;
+
+		this.setScrollLeft(numberOf(this.scrollEl, 'scrollLeft') + shift);
 	}
 
 	/** 줌·오늘 컨트롤은 페이저가 없어도 서야 한다 — 푸터를 늘 붙여 둔다. */
@@ -386,6 +522,8 @@ export class PlusTimelineView extends PlusTableView {
 		endProperty: BasesPropertyId | null
 	): BarRow[] {
 		const labelProperties = this.readBarLabelProperties();
+		const rule = readInProgressRule(this.config);
+		const today = atMidnight(new Date());
 		const out: BarRow[] = [];
 
 		for (let i = 0; i < this.rows.length; i++) {
@@ -394,18 +532,25 @@ export class PlusTimelineView extends PlusTableView {
 			if (!track) continue;
 
 			const entry = row.entry;
-			if (!entry || row.el.hidden) {
-				out.push({ track, entry: null, file: null, label: '', start: null, end: null });
+			if (!entry || this.inCollapsedGroup(row)) {
+				out.push({ track, entry: null, file: null, label: '', start: null, end: null, extended: false });
 				continue;
 			}
+
+			const start = entryDate(entry, startProperty);
+			// 종료가 비었고 진행중이면 오늘까지 늘린다 — 달력과 **같은 규칙 함수**다(1.1 달력-6).
+			const resolved = start
+				? resolveEnd({ rule, entry, start, end: entryDate(entry, endProperty), today })
+				: { end: null, extended: false };
 
 			out.push({
 				track,
 				entry,
 				file: entry.file,
 				label: barLabelOf(entry.file, joinLabel(labelProperties.map((prop) => readEditableValue(entry, prop)))),
-				start: entryDate(entry, startProperty),
-				end: entryDate(entry, endProperty),
+				start,
+				end: resolved.end,
+				extended: resolved.extended,
 			});
 		}
 
@@ -415,7 +560,9 @@ export class PlusTimelineView extends PlusTableView {
 	private syncBars(rows: BarRow[], range: AxisRange, startProperty: BasesPropertyId | null): void {
 		const colorProperty = this.readProperty(COLOR_BY_KEY);
 		const order = colorProperty ? this.colorValues(colorProperty) : [];
-		const colors = colorProperty ? resolveBarColors(order, readBarColors(this.config)) : new Map<string, number>();
+		const colors = colorProperty ? resolveBarColors(order, readBarColors(this.config)) : new Map<string, BarColor>();
+		// 값에 색이 없으면 기본 색으로 떨어진다(1.1 공통-2). 기본 색도 없으면 그때가 강조색이다.
+		const fallback = readDefaultColor(this.config);
 
 		for (const row of rows) {
 			const { track } = row;
@@ -433,6 +580,7 @@ export class PlusTimelineView extends PlusTableView {
 				continue;
 			}
 
+			// 늘린 끝도 여기서는 보통 종료와 같게 다룬다 — 길이 계산은 같고, 다른 것은 표식과 손잡이뿐이다.
 			const end = row.end && row.end >= row.start ? row.end : null;
 			// 시작만 있거나 시작=종료면 점 항목이다 — 배율이 년이면 하루가 1px 미만이라 막대는 사라진다(C4).
 			const point = end === null || end.getTime() === row.start.getTime();
@@ -443,15 +591,15 @@ export class PlusTimelineView extends PlusTableView {
 			track.point = point;
 			track.left = left;
 			track.width = point ? 0 : Math.max(MIN_BAR_WIDTH, right - left);
+			track.extended = row.extended;
 
 			const slot = row.entry && colorProperty ? barColorFor(row.entry, colorProperty, order, colors) : null;
-			track.tinted = slot !== null;
 
-			this.paintBar(track, slot);
+			this.paintBar(track, slot ?? fallback);
 		}
 	}
 
-	private paintBar(track: TimelineTrack, slot: number | null): void {
+	private paintBar(track: TimelineTrack, color: BarColor | null): void {
 		const name = track.label;
 
 		if (track.point) {
@@ -464,16 +612,25 @@ export class PlusTimelineView extends PlusTableView {
 			track.barEl.setCssStyles({ left: `${track.left}px`, width: `${track.width}px` });
 		}
 
-		// 색을 안 켜면 막대는 강조색 하나다 — C1 의 선언 그대로다(확정 8-4).
-		track.barEl.toggleClass('is-tinted', slot !== null);
-		track.pointEl.toggleClass('is-tinted', slot !== null);
-		const paint = slot === null ? '' : `var(--bases-plus-series-${slot})`;
+		/*
+		 * **막대는 언제나 옅다**(확정 4·8 개정). 색이 정해졌으면 `is-tinted`
+		 * 로 그 색을 쓰고, 없으면 CSS 의 강조색 선언으로 떨어진다. 어느 쪽이든 채움이 20% 라 글자는
+		 * 늘 본문색이고 막대 경계에서 갈리지 않는다.
+		 */
+		track.barEl.toggleClass('is-tinted', color !== null);
+		track.pointEl.toggleClass('is-tinted', color !== null);
+		/*
+		 * 오늘까지 늘린 막대는 **끝이 값이 아니다**(1.1 달력-6). 점선으로 구분하고 그 끝의 손잡이를 감춘다 —
+		 * 끌면 사용자가 정하지 않은 종료일이 써진다.
+		 */
+		track.barEl.toggleClass('is-open-ended', track.extended);
+		if (track.extended) track.endHandleEl.hide();
+		else track.endHandleEl.show();
+		const paint = barColorCss(color);
 		track.barEl.setCssProps({ '--bases-plus-tl-color': paint });
 		track.pointEl.setCssProps({ '--bases-plus-tl-color': paint });
 
 		track.labelEl.setText(name);
-		track.labelEl.toggleClass('is-point', track.point);
-		track.labelEl.toggleClass('is-tinted', slot !== null);
 	}
 
 	/**
@@ -512,12 +669,10 @@ export class PlusTimelineView extends PlusTableView {
 			track.labelEl.setCssStyles({ left: `${left}px` });
 
 			/*
-			 * 글자색은 막대의 오른쪽 끝을 경계로 갈린다(확정 7-1 ㉠). 글자를 두 번 그리는 것이 아니라
-			 * 그라디언트를 글자 모양으로 잘라(`background-clip: text`) 한 요소·한 문자열로 두 색을 낸다.
-			 * 색을 켠 막대는 채움이 옅고 글자가 이미 본문색이라 경계에서 갈리지 않는다.
+			 * 글자색은 막대 경계에서 **갈리지 않는다**(확정 7-1 ㉠ 개정). 막대가 언제나 옅어져
+			 * 글자가 늘 본문색이라, 그라디언트를 글자 모양으로 자르던(`background-clip: text`) 산식이 통째로
+			 * 죽었다 — 남겨 두면 계산도 CSS 선언도 결과가 늘 같은 죽은 코드다.
 			 */
-			const inside = track.tinted || track.point ? 0 : Math.max(0, track.left + width - left);
-			track.labelEl.setCssProps({ '--bases-plus-tl-ink': `${inside}px` });
 		}
 	}
 
@@ -545,10 +700,18 @@ export class PlusTimelineView extends PlusTableView {
 			this.tracks[i].top = numberOf(this.rows[i]?.el, 'offsetTop');
 		}
 
+		// 연관 행도 같은 세로 창으로 라벨을 고른다 — 안 재면 0 에 머물러 아래로 스크롤하면 화면 밖으로 셈된다.
+		this.linkedRows.forEach((linked) => {
+			if (linked.attached) linked.track.top = numberOf(linked.el, 'offsetTop');
+		});
 	}
 
+	/** 스크롤 라벨 갱신이 도는 트랙들 — 쿼리 행 트랙과 **지금 붙어 있는** 연관 행 트랙. */
 	private *allTracks(): Generator<TimelineTrack> {
 		for (const track of this.tracks) yield track;
+		for (const linked of this.linkedRows.values()) {
+			if (linked.attached) yield linked.track;
+		}
 	}
 
 	// ── 축·오늘·치수 ────────────────────────────────────────────────────────────────
@@ -598,17 +761,338 @@ export class PlusTimelineView extends PlusTableView {
 	 * 오늘 칸의 자리만 알려 준다 — **그리는 것은 트랙의 배경**이다(3차 4·6번).
 	 * 행 전체를 덮는 요소로 두면 그룹 헤딩 줄까지 가로질러, 띠 색이 불투명하다는 가정에만 기대 가려진다.
 	 */
+	// ── 연관 파일 (1.1 타임라인-1 · 골격) ──────────────────────────────────────────────
+
+	/**
+	 * 그 파일이 가리키는 파일들. **공개 `resolvedLinks` 하나로 끝난다** — 스파이크가 "비공개 0지점"으로
+	 * 판정한 그 경로다. 해석에 실패한 링크는 애초에 이 표에 없으므로 "실제로 있는 파일" 조건이 공짜다.
+	 *
+	 * 중복은 **거르지 않는다**(F2 확정과 정반대). 쿼리 행으로 이미 있는 파일도
+	 * 연관으로 또 나온다. 자기 자신만 뺀다 — 자기를 자기 하위로 그리면 무한이다.
+	 */
+	private outlinksOf(file: TFile | null): TFile[] {
+		if (!file) return [];
+
+		const links = this.app.metadataCache.resolvedLinks?.[file.path];
+		if (!links) return [];
+
+		const out: TFile[] = [];
+		for (const path of Object.keys(links)) {
+			if (path === file.path) continue;
+
+			const target = this.app.vault.getFileByPath(path);
+			if (target) out.push(target);
+		}
+
+		// 연관끼리는 이름순이다 — 부모의 정렬·수동 순서는 부모 행에만 걸린다(F2).
+		out.sort((a, b) => a.basename.localeCompare(b.basename));
+
+		return out;
+	}
+
+	/**
+	 * 부모 행 뒤에 연관 행을 끼운다. **여기서 끼워야 부모와 붙는다** — 나중에 붙이면 `appendChild` 가
+	 * 요소를 맨 뒤로 옮겨 부모와 떨어진다(표 뷰가 이 훅을 연 이유다).
+	 */
+	protected afterRowAppended(row: PlusRow): void {
+		const on = this.config.get(SHOW_OUTLINKS_KEY) === true;
+		const file = row.entry?.file ?? null;
+		const children = on ? this.outlinksOf(file) : [];
+
+		this.syncLinkToggle(row, file, on, children.length > 0);
+		if (!file || children.length === 0 || !this.expandedLinks.has(file.path)) return;
+		/*
+		 * 접힌 그룹의 부모는 감춰져 있다 — 연관 행만 붙이면 **접힌 헤딩 아래에 떠 있는 줄**이 된다.
+		 * 펼침은 그대로 기억하므로 그룹을 다시 펴면 함께 돌아온다. `row.el.hidden` 으로 가리지 않는다:
+		 * 실물 `hide()` 는 `style.display` 만 바꾸고 `hidden` 은 건드리지 않는다(1.15.0 asar 실측).
+		 */
+		if (this.inCollapsedGroup(row)) return;
+
+		for (const child of children) {
+			const linked = this.getLinkedRow(linkedIdOf(file, child));
+			linked.parent = row;
+			linked.attached = true;
+			this.renderLinkedRow(linked, child);
+			this.syncLinkedCells(linked);
+			this.renderLinkedDates(linked, child);
+			this.rowsEl.appendChild(linked.el);
+		}
+	}
+
+	/**
+	 * 연관 행의 날짜·날짜시각 칸을 **표와 같은 상시 입력**으로 그린다. 값은 프론트매터 원문이고
+	 * 쓰기는 표와 같은 `renderDateCell`(→ `processFrontMatter`)이다. 연관 파일은 쿼리 밖이라 `BasesEntry` 가
+	 * 없지만 이 입력이 받는 것은 파일·속성·원문뿐이다.
+	 *
+	 * 칸 종류는 표와 **같은 판정**(`dateCellKind`)이다 — 값 타입 자리에는 원문이 날짜 꼴인지를 넣는다(코어도
+	 * 날짜 꼴 문자열을 날짜 값으로 만든다). 날짜 칸이 아니면(글·목록·체크박스·file.*·formula.*) 지금처럼 빈 칸이다.
+	 * 첫 칸은 이름이라 건너뛴다.
+	 */
+	private renderLinkedDates(linked: LinkedRow, file: TFile): void {
+		const properties = this.getColumns();
+		const front = (this.app.metadataCache.getFileCache(file)?.frontmatter ?? {}) as Record<string, unknown>;
+
+		for (let i = 1; i < linked.cells.length; i++) {
+			// 포커스가 든 칸은 그대로 둔다 — 치던 값과 열어 둔 달력이 갱신에 지워지지 않게(표의 편집 가드와 같은 뜻).
+			if (linked.focusedCell === i) continue;
+
+			const cellEl = linked.cells[i];
+			cellEl.empty();
+			linked.dateInputs[i] = null;
+
+			const property = properties[i] ?? null;
+			cellEl.setAttr('data-property', property);
+			if (!property || !isEditableProperty(property)) continue;
+
+			const raw = readFrontmatterText(front, property);
+			const valueType = raw === '' ? null : DATE_TEXT.test(raw) ? 'date' : 'text';
+			const kind = dateCellKind(this.app, property, valueType, raw);
+			if (kind === null) continue;
+
+			const valueEl = cellEl.createDiv({ cls: 'bases-plus-value bases-rendered-value' });
+			const index = i;
+			linked.dateInputs[i] = renderDateCell({
+				app: this.app,
+				file,
+				property,
+				kind,
+				el: valueEl,
+				current: raw,
+				onFocusChange: (focused) => {
+					if (focused) linked.focusedCell = index;
+					else if (linked.focusedCell === index) linked.focusedCell = -1;
+				},
+			});
+		}
+	}
+
+	/**
+	 * 연관 행의 칸을 윗줄에 맞춘다 — **개수는 지금 열 수, 폭은 부모 행 칸의 폭 규칙 그대로**다.
+	 * 폭을 따로 계산하지 않고 베끼는 이유는 기준이 하나여야 어긋나지 않아서다(사용자 지정·내용 맞춤·채움·
+	 * 끄는 중 어느 경우든 부모 칸이 이미 맞는 값을 갖고 있다).
+	 */
+	private syncLinkedCells(linked: LinkedRow): void {
+		const count = this.getColumns().length;
+
+		while (linked.cells.length < count) linked.cells.push(linked.labelEl.createDiv({ cls: 'bases-plus-cell' }));
+
+		linked.cells.forEach((cellEl, i) => {
+			if (i >= count) {
+				cellEl.hide();
+				return;
+			}
+
+			cellEl.show();
+			cellEl.setCssStyles({ flex: linked.parent?.cells[i]?.el.style.flex ?? '' });
+		});
+	}
+
+	/** 표가 열 폭을 칠한 직후(내용 맞춤·끄는 중·되돌리기) — 행 풀 밖의 연관 행도 같은 폭을 받는다. */
+	protected afterColumnWidths(): void {
+		this.linkedRows.forEach((linked) => this.syncLinkedCells(linked));
+	}
+
+	/**
+	 * 부모 이름 앞의 접기 화살표. 그룹 헤딩과 **같은 어휘**(`.collapse-icon`)를 쓴다(F1).
+	 *
+	 * 연관이 없는 행에서는 **그리지 않되 자리는 남긴다**(`is-empty`). 자리까지 빼면 링크가 있는 행과
+	 * 없는 행의 이름이 서로 다른 x 에서 시작해 목록이 들쭉날쭉해진다 — 화살표를 안 그린다는 F1 의 뜻은
+	 * 지키면서 정렬만 살린다. 옵션을 끄면 그때는 요소째 감춘다(그 화면에는 이 개념이 없다).
+	 */
+	private syncLinkToggle(row: PlusRow, file: TFile | null, on: boolean, has: boolean): void {
+		const cell = row.cells[0];
+		if (!cell) return;
+
+		const existing = this.linkToggles.get(row);
+		if (!on) {
+			existing?.hide();
+			return;
+		}
+
+		const toggleEl = existing ?? this.createLinkToggle(row);
+		toggleEl.show();
+		// 셀은 갱신마다 값을 다시 그리므로 화살표를 **매번 맨 앞으로 되돌린다**(그리기가 순서를 흩는다).
+		cell.el.prepend(toggleEl);
+		toggleEl.toggleClass('is-empty', !has || !file);
+
+		const expanded = has && !!file && this.expandedLinks.has(file.path);
+		toggleEl.toggleClass('is-collapsed', !expanded);
+		toggleEl.setAttr('aria-expanded', expanded ? 'true' : 'false');
+	}
+
+	private createLinkToggle(row: PlusRow): HTMLElement {
+		const toggleEl = row.cells[0].el.createDiv({ cls: 'bases-plus-tl-link-toggle collapse-icon' });
+		setIcon(toggleEl, 'right-triangle');
+		toggleEl.setAttr('role', 'button');
+
+		this.registerDomEvent(toggleEl, 'click', (evt) => {
+			// 이름 셀 안이라 그대로 두면 파일이 열린다 — 화살표는 접기만 한다.
+			evt.preventDefault();
+			evt.stopPropagation();
+
+			const path = row.entry?.file?.path;
+			if (!path) return;
+
+			if (this.expandedLinks.has(path)) this.expandedLinks.delete(path);
+			else this.expandedLinks.add(path);
+
+			this.onDataUpdated();
+		});
+		this.linkToggles.set(row, toggleEl);
+
+		return toggleEl;
+	}
+
+	/** 연관 행은 **id 로 재사용한다** — 자리 기준 풀은 부모가 접히고 펴질 때마다 자리가 밀린다. */
+	private getLinkedRow(id: string): LinkedRow {
+		const existing = this.linkedRows.get(id);
+		this.usedLinkIds.add(id);
+		if (existing) return existing;
+
+		const el = this.rowsEl.createDiv({ cls: 'bases-plus-row bases-plus-tl-row is-linked' });
+		el.setAttr('data-linked-id', id);
+		const labelEl = el.createDiv({ cls: 'bases-plus-tl-label' });
+		// 이름 칸 — 나머지 칸은 `syncLinkedCells` 가 열 수만큼 뒤에 잇는다.
+		const cellEl = labelEl.createDiv({ cls: 'bases-plus-cell' });
+		/*
+		 * `markdown-rendered` 가 있어야 링크가 링크로 보인다 — 코어는 `.internal-link` 를 **그 상자 안에서만**
+		 * 칠한다(app.css:13388). 쿼리 행의 이름 칸은 `FileValue` 가 그 클래스를 붙여 주는데 연관 행은
+		 * `LinkValue` 라 우리가 붙인다. 첫 캡처에서 연관 행 이름만 평문으로 보여 잡았다.
+		 */
+		const valueEl = cellEl.createDiv({ cls: 'bases-plus-value bases-rendered-value markdown-rendered' });
+		/*
+		 * 이름 링크 클릭은 **쿼리 행 이름과 같은 열기 방식**이다(마스터 확인 — 연관 파일만 옵션의 모달이
+		 * 아니라 코어 방식으로 열렸다). 이름은 코어 링크(`LinkValue.renderTo`)라 그대로 두면 코어가 현재 탭에 연다 —
+		 * 표의 이름 칸처럼 **캡처 단계**에서 먼저 받아 같은 규칙(`openFromNameLink`)으로 연다. hover 미리보기·우클릭
+		 * 메뉴는 코어 것이 그대로 남는다. 파일은 누를 때 경로로 다시 찾는다(줄은 id 로 재사용된다).
+		 */
+		this.registerDomEvent(
+			cellEl,
+			'click',
+			(evt) => {
+				const file = this.app.vault.getFileByPath(childPathOf(id));
+				if (file) this.openFromNameLink(file, evt);
+			},
+			{ capture: true }
+		);
+		const track = this.createTrack(el);
+		const linked: LinkedRow = {
+			el,
+			labelEl,
+			cells: [cellEl],
+			valueEl,
+			track,
+			dateInputs: [],
+			focusedCell: -1,
+			attached: false,
+			parent: null,
+			id,
+		};
+
+		/*
+		 * 날짜 칸의 빈자리를 누르면 그 입력에 포커스를 주고 달력을 띄운다 — 표의 날짜 칸과 같은 동작이다
+		 * (`onCellClick`). 입력 위 클릭은 브라우저가 처리하므로 손대지 않는다. 판(label)에 한 번만 걸어
+		 * 칸이 늘어도 리스너가 쌓이지 않는다.
+		 */
+		this.registerDomEvent(labelEl, 'click', (evt) => {
+			// 눌린 자리에서 위로 올라가며 그 칸을 찾는다(판 안의 칸만 본다).
+			let index = -1;
+			for (let el = evt.target as HTMLElement | null; el && el !== labelEl && index === -1; el = el.parentElement) {
+				index = linked.cells.indexOf(el);
+			}
+			const inputEl = index > 0 ? linked.dateInputs[index] : null;
+			if (!inputEl || evt.target === inputEl) return;
+
+			evt.preventDefault();
+			evt.stopPropagation();
+			focusDateInput(inputEl);
+		});
+
+		this.linkedRows.set(id, linked);
+
+		return linked;
+	}
+
+	/**
+	 * 연관 행 한 줄. 이름은 **네이티브 링크**다 — `LinkValue.parseFromString` 이 곧 코어의 링크 렌더라
+	 * hover 미리보기·우클릭 메뉴가 비공개 없이 그대로 달린다(F4).
+	 */
+	private renderLinkedRow(linked: LinkedRow, file: TFile): void {
+		linked.el.show();
+		linked.valueEl.empty();
+
+		const linktext = this.app.metadataCache.fileToLinktext(file, '');
+		const value = LinkValue.parseFromString(this.app, `[[${linktext}]]`, '');
+		if (value) value.renderTo(linked.valueEl, this.app.renderContext);
+		else linked.valueEl.setText(file.basename);
+	}
+
+	/**
+	 * 이번 화면의 연관 막대들 — 칠하기는 쿼리 행과 같은 `syncBars` 가 한다. 날짜는 **프론트매터에서 직접 읽는다**
+	 * — 연관 파일은 쿼리 밖이라 `BasesEntry` 가 없다. 날짜가 없으면 트랙만 비고 왼쪽 이름은 그대로 남는다(F3).
+	 *
+	 * 라벨·색·진행중 늘이기는 다음 판이다 — 라벨은 비우고, 진행중 규칙은 항목 값이 필요해 걸지 않는다.
+	 */
+	private collectLinkedBars(startProperty: BasesPropertyId | null, endProperty: BasesPropertyId | null): BarRow[] {
+		const out: BarRow[] = [];
+
+		this.linkedRows.forEach((linked, id) => {
+			if (!this.usedLinkIds.has(id)) return;
+
+			const file = this.app.vault.getFileByPath(childPathOf(id));
+			const front = file ? this.app.metadataCache.getFileCache(file)?.frontmatter : null;
+			const start = front ? parseDateText(readFrontmatterText(front, startProperty)) : null;
+			const end = front ? parseDateText(readFrontmatterText(front, endProperty)) : null;
+
+			out.push({ track: linked.track, entry: null, file, label: '', start, end, extended: false });
+		});
+
+		return out;
+	}
+
+	/**
+	 * 이번 갱신에 안 쓰인 연관 행을 **떼어 낸다** — 풀에서는 지우지 않는다. 연관 행은 막대 트랙의 끌기 리스너를
+	 * 뷰 수명으로 건다(`createTrack` → `registerDomEvent`). 지우고 다시 만들면 접고 펼 때마다 리스너가 쌓인다.
+	 * id(부모 + 자식) 기준이라 풀 크기는 이번 세션에 펼쳐 본 줄 수로 묶인다.
+	 */
+	private sweepLinkedRows(): void {
+		this.linkedRows.forEach((linked, id) => {
+			if (this.usedLinkIds.has(id)) return;
+
+			linked.el.remove();
+			linked.attached = false;
+			// 떼어 낸 줄의 날짜 칸은 포커스를 잃는다 — 다시 붙을 때 새로 그려야 한다.
+			linked.focusedCell = -1;
+		});
+		this.usedLinkIds.clear();
+	}
+
 	private syncToday(range: AxisRange, today: Date): void {
 		const at = startOfUnit(today, range.unit, range.weekStart);
 
 		this.scrollEl.setCssProps({ '--bases-plus-tl-today-left': `${xOf(range, at)}px` });
 	}
 
+	/**
+	 * 주말 띠와 주 경계선(1.1 타임라인-3). 오늘 틴트와 같이 **자리만 알려 주고 그리는 것은 배경**이다 —
+	 * 요소로 두면 행마다 주말이 7일에 두 개씩 늘어 성능 규정에 걸린다.
+	 *
+	 * 색을 지우면(빈 문자열) 뷰 선언의 `transparent` 로 떨어져 띠가 사라진다. **선언을 통째로 끄지 않는
+	 * 이유**는 그 자리에 격자선이 함께 들어 있어서다 — 변수가 하나라도 없는 값이 되면 `background-image`
+	 * 전체가 무효가 되어 격자까지 사라진다(마스터 4차 2번의 증상).
+	 */
+	private syncWeekBands(range: AxisRange): void {
+		const bands = weekBandsOf(range);
+
+		this.scrollEl.setCssProps({
+			'--bases-plus-tl-weekend-left': `${bands.weekendLeft}px`,
+			'--bases-plus-tl-week-left': `${bands.weekLeft}px`,
+		});
+		this.scrollEl.toggleClass('is-week-bands', bands.enabled);
+	}
+
 	private syncTools(level: ZoomLevel): void {
 		this.unitLabelEl.setText(levelName(level));
-		// 고를 값이 없는 대화상자를 열 수 없게 한다 — `Color by` 가 비면 요소 자체가 없다(H · J1).
-		if (this.readProperty(COLOR_BY_KEY)) this.colorButtonEl.show();
-		else this.colorButtonEl.hide();
 
 		// 그룹이 없으면 헤딩이 없어 `+` 가 설 자리가 없다 — 그때만 푸터에 하나 둔다(G).
 		if (this.getGroupProperty() === null) this.addButtonEl.show();
@@ -790,12 +1274,12 @@ export class PlusTimelineView extends PlusTableView {
 			width: 0,
 			top: 0,
 			active: false,
-			tinted: false,
 			label: '',
 			file: null,
 			start: null,
 			end: null,
 			point: false,
+			extended: false,
 		};
 
 		barEl.hide();
@@ -999,7 +1483,11 @@ export class PlusTimelineView extends PlusTableView {
 	private onEmptyTrackClick(track: TimelineTrack, evt: MouseEvent): void {
 		const range = this.range;
 		const startProperty = this.getStartProperty();
-		// 막대가 있는 트랙은 막대가 클릭을 받는다 — 빈자리에서만 동작한다.
+		/*
+		 * 막대가 있는 트랙은 막대가 클릭을 받는다 — 빈자리에서만 동작한다. **연관 행도 같다**(마스터
+		 * 결정): 그 연관 노트에 뷰의 시작 속성으로 쓰고, 그 속성이 없던 노트에는 새로 생긴다. 왼쪽 판의 날짜 칸·
+		 * 이름 링크는 판 쪽 요소라 이 트랙 클릭과 겹치지 않고, 막대를 끈 뒤의 클릭은 막대가 있어(`active`) 여기서 빠진다.
+		 */
 		if (!range || !startProperty || track.active || !track.file) return;
 		if (evt.button !== 0 || evt.defaultPrevented || this.bar) return;
 
@@ -1013,10 +1501,17 @@ export class PlusTimelineView extends PlusTableView {
 		void this.writeDates(track, at, at, false);
 	}
 
+	/**
+	 * 쓰기 전 원문 — 시각이 붙어 있던 값은 시각을 지키려고 읽는다(`formatLike`). 쿼리 밖 파일(연관 행)은 항목이
+	 * 없으므로 **프론트매터 원문**에서 읽는다. 빈 문자열로 두면 `2026-08-05T10:30` 이 날짜만 남고 시각이 지워진다.
+	 */
 	private originalText(file: TFile, property: BasesPropertyId): string {
 		const entry = (this.data?.data ?? []).find((candidate) => candidate.file?.path === file.path);
+		if (entry) return readEditableValue(entry, property);
 
-		return entry ? readEditableValue(entry, property) : '';
+		const front = this.app.metadataCache.getFileCache(file)?.frontmatter;
+
+		return front ? readFrontmatterText(front as Record<string, unknown>, property) : '';
 	}
 
 	private watchEscape(): () => void {
@@ -1045,77 +1540,30 @@ export class PlusTimelineView extends PlusTableView {
 
 	/**
 	 * 색 대화상자의 진입점이 **푸터 버튼**인 것은 공개 뷰 옵션에 버튼 종류가 없기 때문이다 —
-	 * `BasesOptions` 는 dropdown·file·folder·formula·multitext·property·slider·text·toggle 뿐이다.
-	 * `Color by` 가 비면 이 버튼 자체가 없다(H 의 감춤 조건 그대로).
+	 * `BasesOptions` 는 dropdown·file·folder·formula·multitext·property·slider·text·toggle 뿐이고
+	 * 색 타입은 아예 없다. 그래서 기본 색(1.1 공통-2)·직접 고른 색(공통-3)도 이 대화상자 안이 유일한 길이다.
+	 *
+	 * **`Color by` 가 비어도 연다**(확정 8-3 개정). 값 목록은 그때 비지만 기본 색 줄은 남는다.
 	 */
 	private openBarColors(): void {
 		const property = this.readProperty(COLOR_BY_KEY);
-		if (!property) return;
 
 		openBarColorModal({
 			app: this.app,
-			title: this.config.getDisplayName(property),
-			values: this.colorValues(property),
+			title: property ? this.config.getDisplayName(property) : t('Bar colors'),
+			values: property ? this.colorValues(property) : [],
 			colors: readBarColors(this.config),
+			defaultColor: readDefaultColor(this.config),
+			hasProperty: property !== null,
 			onChange: (colors) => {
 				saveBarColors(this.config, colors);
 				this.onDataUpdated();
 			},
+			onDefaultChange: (color) => {
+				saveDefaultColor(this.config, color);
+				this.onDataUpdated();
+			},
 		});
-	}
-
-	// ── 항목 추가 ──────────────────────────────────────────────────────────────────
-
-	/**
-	 * 그 그룹의 값을 심어 만든다. **폴더 그룹만 자리를 정하지 못한다** — `frontmatterProcessor` 는
-	 * 프론트매터만 만지고 생성 위치는 네이티브 설정이 정하므로, 만든 뒤 그 폴더로 옮긴다(확정 6).
-	 */
-	private async addItem(groupId: string | null): Promise<void> {
-		const property = this.getGroupProperty();
-		const folder = property === 'file.folder' && groupId ? groupId : null;
-
-		if (folder !== null) this.armFolderMove(folder);
-
-		try {
-			await this.createFileForView(undefined, (frontmatter: Record<string, unknown>) =>
-				seedGroupValue(this.app, frontmatter, property, groupId)
-			);
-		} catch (error) {
-			console.error('Bases Plus: creating the item failed.', error);
-			this.disarmFolderMove();
-		}
-	}
-
-	private armFolderMove(folder: string): void {
-		this.disarmFolderMove();
-
-		this.folderWatch = this.app.vault.on('create', (file) => {
-			this.disarmFolderMove();
-			// 폴더가 만들어져도 같은 이벤트가 온다 — 파일일 때만 옮긴다.
-			if (!(file instanceof TFile) || !file.name) return;
-
-			const path = folder === '' ? file.name : `${folder}/${file.name}`;
-			// 안 옮기면 그 그룹에 추가한 항목이 **다른 그룹에 나타난다**(확정 6).
-			void this.app.fileManager.renameFile(file, path).catch((error) => {
-				console.error('Bases Plus: moving the new item into its folder failed.', error);
-			});
-		});
-
-		const view = this.rootEl.ownerDocument?.defaultView as TimerHost | undefined;
-		if (typeof view?.setTimeout === 'function') {
-			this.folderTimer = view.setTimeout(() => this.disarmFolderMove(), 60000);
-		}
-	}
-
-	private disarmFolderMove(): void {
-		if (this.folderWatch) {
-			this.app.vault.offref(this.folderWatch);
-			this.folderWatch = null;
-		}
-
-		const view = this.rootEl.ownerDocument?.defaultView as TimerHost | undefined;
-		if (this.folderTimer && typeof view?.clearTimeout === 'function') view.clearTimeout(this.folderTimer);
-		this.folderTimer = 0;
 	}
 
 	// ── 푸터 도구 ──────────────────────────────────────────────────────────────────
@@ -1197,31 +1645,6 @@ function shiftDate(date: Date, unit: TimelineUnit, steps: number): Date {
 	}
 }
 
-/**
- * 새 항목에 그룹 값을 심는다. 태그 그룹은 콜백만으로 끝나고(확정 6), 목록 타입은 배열로 넣어야
- * 프론트매터가 네이티브와 같은 모양이 된다.
- */
-function seedGroupValue(
-	app: PlusTimelineView['app'],
-	frontmatter: Record<string, unknown>,
-	property: BasesPropertyId | null,
-	groupId: string | null
-): void {
-	if (!property || groupId === null || groupId === '') return;
-
-	if (property === 'file.tags') {
-		frontmatter.tags = [groupId.replace(/^#/, '')];
-		return;
-	}
-
-	if (!isEditableProperty(property)) return;
-
-	const name = String(property).slice(String(property).indexOf('.') + 1);
-	const type = registeredPropertyType(app, property);
-
-	frontmatter[name] = type === 'multitext' || type === 'tags' || type === 'aliases' ? [groupId] : groupId;
-}
-
 function numberOf(el: HTMLElement | undefined, key: string): number {
 	const value = (el as unknown as Record<string, unknown> | undefined)?.[key];
 
@@ -1267,8 +1690,20 @@ function timelineViewOptions(config: BasesViewConfig, host: PlusTableHost): Base
 	return ([
 		{ type: 'property', key: START_DATE_KEY, displayName: t('Start date') },
 		{ type: 'property', key: END_DATE_KEY, displayName: t('End date') },
+		/*
+		 * 진행중 막대(1.1 달력-6) — **달력과 같은 키**라 한 base 에서 두 뷰가 같은 항목을 같은 길이로 그린다.
+		 * 종료가 비어 있어도 상태가 이 값이면 오늘까지 늘려 그린다. 둘 다 정해야 규칙이 선다.
+		 */
+		{ type: 'property', key: IN_PROGRESS_PROPERTY_KEY, displayName: t('In progress property') },
+		{
+			type: 'text',
+			key: IN_PROGRESS_VALUE_KEY,
+			displayName: t('In progress value'),
+			placeholder: t('In progress'),
+		},
 	] as BasesAllOptions[])
 		.concat(tableViewOptions(config, host))
+		// 그룹에 넣는 방법(`Group target property`)은 표 목록 끝에 실려 온다 — 정의는 groupSeed 한 곳.
 		.concat([
 			{ type: 'property', key: COLOR_BY_KEY, displayName: t('Color by') },
 			{
@@ -1277,8 +1712,14 @@ function timelineViewOptions(config: BasesViewConfig, host: PlusTableHost): Base
 				// 한 줄에 속성 하나. 비우면 파일 이름이다.
 				displayName: t('Bar label'),
 			},
+			/*
+			 * 연관 파일(1.1 타임라인-1) — **기본이 꺼짐**이라 쓰던 base 는 바뀌지 않는다. 2026-08-08 에
+			 * 취소된 기능의 골격 재도입이고, 그때 취소 사유가 임베드였다(F 장 개정 절).
+			 */
+			{ type: 'toggle', key: SHOW_OUTLINKS_KEY, displayName: t('Show outlinks') },
 		] as BasesAllOptions[]);
 }
+
 
 export function createPlusTimelineRegistration(host: PlusTableHost): BasesViewRegistration {
 	return {
@@ -1295,4 +1736,4 @@ export function registerPlusTimelineView(plugin: Plugin, host: PlusTableHost): b
 	return plugin.registerBasesView(PLUS_TIMELINE_VIEW_TYPE, createPlusTimelineRegistration(host));
 }
 
-export { BAR_COLORS_KEY, LABEL_WIDTH_KEY, START_DATE_KEY, END_DATE_KEY, UNIT_KEY };
+export { BAR_COLORS_KEY, DEFAULT_COLOR_KEY, LABEL_WIDTH_KEY, START_DATE_KEY, END_DATE_KEY, UNIT_KEY };

@@ -1,6 +1,6 @@
 {
   "name": "obsidian-bases-plus",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Extends Obsidian Bases with paging, grouping, manual ordering, and richer open targets.",
   "main": "main.js",
   "private": true,
@@ -10,7 +10,8 @@
     "typecheck": "tsc -noEmit -skipLibCheck",
     "test": "node test/run.cjs",
     "preview": "node test/preview/render.cjs",
-    "preview:assets": "node test/preview/extract-app-assets.cjs"
+    "preview:assets": "node test/preview/extract-app-assets.cjs",
+    "test:realbrowser": "node test/realbrowser/run.cjs"
   },
   "keywords": [],
   "author": "dhkim",

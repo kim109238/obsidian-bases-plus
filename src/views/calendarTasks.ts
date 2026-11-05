@@ -17,7 +17,8 @@ export interface CalendarTask {
 	line: number;
 	status: TaskStatus;
 	text: string;
-	due: Date;
+	/** 달력에서 **설 칸**. 어느 날짜를 쓸지는 상태가 정한다(`taskDateFor`). */
+	date: Date;
 }
 
 /**
@@ -160,9 +161,9 @@ export class CalendarTaskSource {
 
 		for (const line of lines) {
 			const parsed = parseTaskLine(rows[line] ?? '');
-			if (!parsed || !parsed.due) continue;
+			if (!parsed || !parsed.date) continue;
 
-			tasks.push({ path: file.path, line: line + 1, ...parsed, due: parsed.due });
+			tasks.push({ path: file.path, line: line + 1, ...parsed, date: parsed.date });
 		}
 
 		this.parsed.set(file.path, { mtime, tasks });
@@ -173,16 +174,46 @@ export class CalendarTaskSource {
 
 /**
  * 태스크 줄 하나를 읽는다. 지원 표기는 **이모지만**이다(마스터 확정) — dataview 인라인 필드(`due::`)를
- * 쓰는 줄은 기한이 안 잡혀 달력에 안 나온다. 그 한계는 뷰 옵션 설명에 적혀 있다(함정 B).
+ * 쓰는 줄은 날짜가 안 잡혀 달력에 안 나온다. 그 한계는 뷰 옵션 설명에 적혀 있다(함정 B).
  */
-export function parseTaskLine(line: string): { status: TaskStatus; text: string; due: Date | null } | null {
+export function parseTaskLine(line: string): { status: TaskStatus; text: string; date: Date | null } | null {
 	const match = /^\s*(?:[-*+]|\d+[.)])\s+\[(.)\]\s*(.*)$/.exec(line);
 	if (!match) return null;
 
 	const body = match[2];
-	const due = parseDueDate(body);
+	const status = taskStatusOf(match[1]);
 
-	return { status: taskStatusOf(match[1]), text: cleanTaskText(body), due };
+	return {
+		status,
+		text: cleanTaskText(body),
+		date: taskDateFor(status, {
+			due: emojiDate(body, '📅'),
+			done: emojiDate(body, '✅'),
+			cancelled: emojiDate(body, '❌'),
+		}),
+	};
+}
+
+/**
+ * 어느 날짜 칸에 설지는 **상태가 정한다**(1.1 달력-1).
+ *
+ * - 완료 → 완료일(✅), 없으면 기한(📅)
+ * - 취소 → 취소일(❌), 없으면 기한(📅)
+ * - 그 외 → 기한(📅)
+ *
+ * 셋 다 없으면 `null` 이고 그 태스크는 그리지 않는다 — 날짜 없는 태스크를 아무 칸에나 두면 거짓이 된다.
+ *
+ * **두 수집 경로가 이 함수 하나를 부른다.** 자체 파서와 Tasks 플러그인 캐시가 갈라지면 같은 볼트에서
+ * Tasks 설치 여부에 따라 태스크가 다른 날에 뜬다.
+ */
+export function taskDateFor(
+	status: TaskStatus,
+	dates: { due: Date | null; done: Date | null; cancelled: Date | null }
+): Date | null {
+	if (status === 'done') return dates.done ?? dates.due;
+	if (status === 'cancelled') return dates.cancelled ?? dates.due;
+
+	return dates.due;
 }
 
 /**
@@ -199,9 +230,12 @@ export function taskStatusOf(symbol: string): TaskStatus {
 	return 'todo';
 }
 
-/** 기한은 📅 뒤의 `YYYY-MM-DD` 다. 다른 이모지 날짜(🛫 시작 · ⏳ 예정 · ✅ 완료)는 배치에 쓰지 않는다. */
-function parseDueDate(text: string): Date | null {
-	const match = /📅\s*(\d{4}-\d{2}-\d{2})/.exec(text);
+/**
+ * 그 이모지 뒤의 `YYYY-MM-DD`. 배치에 쓰는 것은 기한(📅)·완료일(✅)·취소일(❌) 셋이고,
+ * 시작(🛫)·예정(⏳)은 읽지 않는다 — 그 둘은 "언제 할 수 있는가"라 칸을 정하는 값이 아니다.
+ */
+function emojiDate(text: string, mark: string): Date | null {
+	const match = new RegExp(`${mark}\\s*(\\d{4}-\\d{2}-\\d{2})`, 'u').exec(text);
 
 	return match ? parseDateText(match[1]) : null;
 }
@@ -261,6 +295,8 @@ function groupTasks(payload: unknown): Map<string, CalendarTask[]> {
 function readPluginTask(raw: unknown): CalendarTask | null {
 	const task = raw as {
 		dueDate?: unknown;
+		doneDate?: unknown;
+		cancelledDate?: unknown;
 		description?: unknown;
 		status?: { symbol?: unknown; type?: unknown };
 		taskLocation?: { path?: unknown; lineNumber?: unknown; _path?: unknown };
@@ -269,16 +305,25 @@ function readPluginTask(raw: unknown): CalendarTask | null {
 	} | null;
 	if (!task) return null;
 
-	const due = readMomentDate(task.dueDate);
+	const status = pluginStatusOf(task.status);
+	/*
+	 * Tasks 는 완료일·취소일도 갖고 있다. **자체 파서와 같은 규칙 함수**를 태워 두 경로가 갈라지지 않게 한다 —
+	 * 서드파티 내부 계약이라 필드가 없거나 모양이 바뀌면 그 날짜만 null 이 되고 규칙은 그대로 선다.
+	 */
+	const date = taskDateFor(status, {
+		due: readMomentDate(task.dueDate),
+		done: readMomentDate(task.doneDate),
+		cancelled: readMomentDate(task.cancelledDate),
+	});
 	const path = firstString(task.taskLocation?.path, task.taskLocation?._path, task.path);
-	if (!due || !path) return null;
+	if (!date || !path) return null;
 
 	return {
 		path,
 		line: typeof task.lineNumber === 'number' ? task.lineNumber : numberOr(task.taskLocation?.lineNumber, 0),
-		status: pluginStatusOf(task.status),
+		status,
 		text: typeof task.description === 'string' ? task.description : '',
-		due,
+		date,
 	};
 }
 

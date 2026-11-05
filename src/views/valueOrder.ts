@@ -50,16 +50,20 @@ export function saveValueOrder(
  * base 에 없는 값의 순서를 정해 봐야 화면에 쓰이지 않는다(F3).
  *
  * 저장된 순서를 앞에 세우고(그 열에 아직 남아 있는 값만), 나머지는 사전순으로 뒤에 붙인다.
+ *
+ * @param read 행 하나의 항목을 읽는 법. 기본은 값 객체다. 알약 칸의 제안(표-2)은 **프론트매터 원문**을 넘긴다 —
+ *   고르면 그 글자가 그대로 저장되므로, 값 객체의 `#` 붙은 태그를 후보로 내면 `#` 이 저장된다(발견 1).
  */
 export function collectValues(
 	entries: BasesEntry[],
 	property: BasesPropertyId,
-	saved: string[]
+	saved: string[],
+	read: (entry: BasesEntry) => string[] = (entry) => readListItems(entry, property, readEditableValue(entry, property))
 ): string[] {
 	const seen = new Set<string>();
 
 	for (const entry of entries) {
-		for (const item of readListItems(entry, property, readEditableValue(entry, property))) {
+		for (const item of read(entry)) {
 			seen.add(item);
 		}
 	}

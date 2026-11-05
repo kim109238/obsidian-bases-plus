@@ -27,6 +27,7 @@ const KO: Record<string, string> = {
 	'Plus timeline': '플러스 타임라인',
 	'Plus calendar': '플러스 달력',
 	'Plus graph': '플러스 그래프',
+	'Plus kanban': '플러스 칸반',
 
 	// ── 열기 계층 ───────────────────────────────────────────────────────────────
 	'Open with Bases Plus': 'Bases Plus 로 열기',
@@ -68,8 +69,16 @@ const KO: Record<string, string> = {
 	'Reorder value': '값 순서 바꾸기',
 	'Reset colors': '색 재설정',
 	'Color {{index}}': '색 {{index}}',
+	// 코어 대조를 못 했다 — 설치본 1.13.7 `app.js` 에 색 선택기 문구의 한국어 사전이 없다(`colorPicker*`
+	// 키는 `colorPickerEl` 하나뿐이고 번들에 한글이 0건이다). 그래서 우리 어휘로 짓되 이 절의 다른 이름과
+	// 결을 맞춘다.
+	'Default color': '기본 색',
+	'Accent color': '강조색',
+	'Custom color': '직접 고른 색',
 	'No values yet. Values appear here once notes in this base use this property.':
 		'아직 값이 없습니다. 이 베이스의 노트가 이 속성을 쓰면 여기에 나타납니다.',
+	'Set Color by in view options to give each value its own color.':
+		'값마다 색을 주려면 뷰 옵션에서 색 기준을 정하세요.',
 	'No values yet': '아직 값이 없습니다',
 
 	// ── 타임라인 ────────────────────────────────────────────────────────────────
@@ -82,7 +91,26 @@ const KO: Record<string, string> = {
 	'Zoom level': '배율',
 	Today: '오늘',
 	'Bar colors': '막대 색',
+	'Show outlinks': '연관 파일 표시',
 	'New item': '항목 추가',
+
+	// ── 그룹 더하기 ─────────────────────────────────────────────────────────────
+
+	'Group target property': '그룹 대상 속성',
+	'Set a group target property to add items to this group.':
+		'이 그룹에 항목을 추가하려면 그룹 대상 속성을 정하세요.',
+	'Added to {{folder}}.': '{{folder}}에 추가했습니다.',
+	'Moved to {{group}}.': '{{group}}(으)로 옮겼습니다.',
+	// 같은 이름이 있는 폴더로 옮겨 이름에 ` 1` 이 붙었을 때 — 바뀐 이름을 알린다.
+	'Moved to {{group}} and renamed to {{name}}.': '{{group}}(으)로 옮기며 같은 이름이 있어 {{name}}(으)로 바꿨습니다.',
+	// 만들 종류(공통-6). 어휘는 코어 한국어 사전을 따랐다 — 설치본 1.13.7 i18n/ko.txt 의 "새 캔버스".
+	'New note': '새 노트',
+	'New canvas': '새 캔버스',
+	'Created {{name}} in {{folder}}. Canvas files cannot carry properties, so it is not in this group.':
+		'{{folder}}에 {{name}}을(를) 만들었습니다. 캔버스 파일은 속성을 가질 수 없어 이 그룹에는 들어가지 않습니다.',
+	// 볼트 최상위를 부르는 말은 코어를 그대로 따른다 — 설치본 1.13.7 의 새 노트 위치 설정이
+	// `optionChoiceVaultRoot: "Vault folder"` ↔ "보관함 최상위 폴더" 다.
+	'the vault folder': '보관함 최상위 폴더',
 	Day: '일',
 	Week: '주',
 	Month: '월',
@@ -97,13 +125,20 @@ const KO: Record<string, string> = {
 	Sunday: '일요일',
 	Monday: '월요일',
 	'Wrap item text': '항목 글자 줄바꿈',
-	'Show tasks': '태스크 표시',
+	'Items shown': '보이는 항목',
+	'Files only': '파일만',
+	'Tasks only': '태스크만',
+	'Files and tasks': '파일과 태스크',
 	'Properties in item': '항목 안 속성',
 	'Name and value': '이름과 값',
 	'Values only': '값만',
 	'Show empty properties': '빈 속성 표시',
-	'Checkbox before title': '제목 앞 체크박스',
+	'Before title': '제목 앞',
 	'Checkbox on notes without it': '속성이 없는 노트에도 체크박스',
+	// 진행중 막대 — 달력과 타임라인이 같은 문구를 쓴다(1.1 달력-6).
+	'In progress property': '진행중 판정 속성',
+	'In progress value': '진행중으로 볼 값',
+	'In progress': '진행중',
 	'Editable property': '수정할 속성',
 	'Open items with': '항목 열기 방식',
 	'Previous period': '이전 기간',
@@ -119,11 +154,30 @@ const KO: Record<string, string> = {
 	'This calendar is taller than the embed. Set a height on the embed or use week view.':
 		'달력이 임베드보다 높습니다. 임베드에 높이를 주거나 주 보기를 쓰세요.',
 
+	// ── 칸반 ────────────────────────────────────────────────────────────────────
+	'Card limit': '카드 제한',
+	'Top cards per column': '열마다 위에서 몇 장',
+	'Pages per column': '열마다 페이지',
+	'Cards per column': '열당 카드 수',
+	'Kanban needs a group. Choose Group by in the toolbar.':
+		'칸반은 그룹이 있어야 합니다. 툴바에서 그룹 기준을 정하세요.',
+	'Set a group target property to move cards.':
+		'카드를 옮기려면 그룹 대상 속성을 정하세요.',
+	// 노트가 없어 넣을 폴더를 모르는 열의 `+` 툴팁(그룹 대상 속성이 폴더인 수식 보드).
+	'This column has no notes, so its folder is unknown.': '이 열에는 노트가 없어 넣을 폴더를 알 수 없습니다.',
+
 	// ── 그래프 ──────────────────────────────────────────────────────────────────
 	'X property': 'X 속성',
 	'X window': 'X 창',
 	All: '전체',
 	Units: '단위',
+	'Y range': 'Y 범위',
+	'From zero': '0부터',
+	'Fit to data': '데이터에 맞춤',
+	'Set manually': '직접 지정',
+	'Y min': 'Y 최소',
+	'Y max': 'Y 최대',
+	'Plot height': '플롯 높이',
 	'Show dots': '점 표시',
 	Always: '항상',
 	'On hover': '마우스 올릴 때',
@@ -138,6 +192,8 @@ const KO: Record<string, string> = {
 	'No numeric values to plot in the selected Y properties.': '고른 Y 속성에 그릴 숫자 값이 없습니다.',
 	'1 row has no X value and is not drawn.': 'X 값이 없는 행 1개는 그리지 않았습니다.',
 	'{{count}} rows have no X value and are not drawn.': 'X 값이 없는 행 {{count}}개는 그리지 않았습니다.',
+	'1 value is outside the Y range and is not drawn.': 'Y 범위 밖 값 1개는 그리지 않았습니다.',
+	'{{count}} values are outside the Y range and are not drawn.': 'Y 범위 밖 값 {{count}}개는 그리지 않았습니다.',
 
 	// ── 뷰 껍데기 ───────────────────────────────────────────────────────────────
 	'Bases Plus could not render this view. Open the developer console for the reason.':
@@ -161,8 +217,8 @@ const KO: Record<string, string> = {
 	'Used by views that have no number of their own. Views with a number keep it.':
 		'자기 값이 없는 뷰가 이 값을 씁니다. 값이 있는 뷰는 그대로 둡니다.',
 	'Calendar tasks': '달력 태스크',
-	'The calendar reads due dates written with the Tasks emoji syntax, like 📅 2026-08-06. Dates written as Dataview inline fields (due::) only show up when the Tasks plugin is installed.':
-		'달력은 Tasks 이모지 문법으로 적은 기한을 읽습니다(예 📅 2026-08-06). Dataview 인라인 필드(due::)로 적은 날짜는 Tasks 플러그인이 설치돼 있을 때만 나옵니다.',
+	'The calendar reads dates written with the Tasks emoji syntax: a done task uses its ✅ date, a cancelled task its ❌ date, and everything else the 📅 due date. Dates written as Dataview inline fields (due::) only show up when the Tasks plugin is installed.':
+		'달력은 Tasks 이모지 문법으로 적은 날짜를 읽습니다. 완료한 일은 ✅ 날짜, 취소한 일은 ❌ 날짜, 나머지는 📅 기한 칸에 섭니다. Dataview 인라인 필드(due::)로 적은 날짜는 Tasks 플러그인이 설치돼 있을 때만 나옵니다.',
 };
 
 DICTIONARIES.ko = KO;

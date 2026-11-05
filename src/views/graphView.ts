@@ -34,7 +34,7 @@ import {
 	thinByGap,
 	windowRange,
 } from './graphScale';
-import type { Axis, AxisKind, PlotPoint } from './graphScale';
+import type { Axis, AxisKind, PlotPoint, ValueRange, ValueRangeMode } from './graphScale';
 import { t, translateChoices } from '../shared/i18n';
 
 /** `.base` 파일의 `views[].type` 에 그대로 기록된다. 바꾸면 기존 `.base` 가 뷰를 못 찾는다. */
@@ -60,6 +60,21 @@ const UNITS_KEY = 'yUnits';
 const X_WINDOW_KEY = 'xWindow';
 const SHOW_DOTS_KEY = 'showDots';
 const MISSING_VALUES_KEY = 'missingValues';
+/**
+ * y 축이 무엇을 감싸는가(1.1 그래프-1). 비우면 `zero` 라 **옵션을 안 건드린 base 는 지금 그대로**다.
+ *
+ * 마스터 요구(1.1 카드) — "작은 범위에서 너무 차이가 커서 흐름을 볼 수 없음". 0 을 강제로 포함하던 것이
+ * 70~75 인 계열을 0~80 축에 눌러 평평하게 만들던 자리다.
+ */
+const Y_RANGE_KEY = 'yRange';
+const Y_MIN_KEY = 'yMin';
+const Y_MAX_KEY = 'yMax';
+/**
+ * 플롯 높이(px). 마스터 의견 — "범위 지정과 더불어 세로를 얼마의 크기로 잡을지도 결정이 되어야
+ * 할 거 같다. 이건 한번 나와봐야 알 거 같기도 하다". 눈금 간격은 자동으로 두고 **높이만** 받는다 —
+ * 간격까지 받으면 눈금이 글자보다 촘촘해지는 조합을 사용자가 만들 수 있다.
+ */
+const PLOT_HEIGHT_KEY = 'plotHeight';
 /** 열기 방식은 표·달력과 **같은 키**다 — 뷰를 바꿔도 고른 방식이 그대로 산다. */
 const OPEN_MODE_KEY = 'openMode';
 
@@ -73,6 +88,13 @@ const SHOW_DOTS_CHOICES: Record<string, string> = {
 const MISSING_VALUES_CHOICES: Record<string, string> = {
 	break: 'Break line',
 	connect: 'Connect',
+};
+
+/** 저장 값은 영어다. 이름이 **무엇을 감싸는가**를 말하고 값이 그 답이다(F1 · `Missing values` 와 같은 결). */
+const Y_RANGE_CHOICES: Record<ValueRangeMode, string> = {
+	zero: 'From zero',
+	data: 'Fit to data',
+	manual: 'Set manually',
 };
 
 /**
@@ -218,12 +240,23 @@ export class PlusGraphView extends BasesView {
 	 * 전체 구간을, 스크롤 위치가 창의 자리를 뜻한다. 창이 없으면 요소째 감춘다.
 	 */
 	private readonly railEl: HTMLElement;
+	/**
+	 * 띠가 지금 서 있는가 — **띠를 세우고 감추는 자리에서 함께 정한다.** 요소의 `.hidden` 으로 묻지 않는다:
+	 * 실물 `hide()` 는 `style.display` 만 바꿔 `.hidden` 이 늘 거짓이라(1.15.0 enhance.js), 창이 없을 때도
+	 * 가로 휠을 가로채 노트·뷰의 가로 스크롤을 막았다.
+	 */
+	private railShown = false;
 	private readonly railTrackEl: HTMLElement;
 	private readonly errorEl: HTMLElement;
 	private readonly legendItems: LegendItem[] = [];
 	/** 점 요소 풀. 갱신마다 다시 만들지 않는다(성2). */
 	private readonly dots: GraphDot[] = [];
 	private plan: GraphPlan | null = null;
+	/**
+	 * y 범위 밖이라 그리지 않은 값의 개수(1.1 그래프-1). **자리 잡기가 정한다** — 축은 잰 높이에서 나오므로
+	 * 값을 모으는 단계에서는 아직 알 수 없다. 안내 띠가 이 수를 읽는다.
+	 */
+	private outOfRange = 0;
 	/**
 	 * 범례로 감춘 시리즈. **저장하지 않는다** — 보고 있는 상태이지 뷰 설정이 아니다(표의 페이지·달력의 펼침과
 	 * 같은 판단). 갱신을 넘어 살아 있어야 하므로 요소가 아니라 속성 id 로 들고 있는다.
@@ -258,7 +291,7 @@ export class PlusGraphView extends BasesView {
 		this.railTrackEl = this.railEl.createDiv({ cls: 'bases-plus-graph-rail-track' });
 		this.errorEl = createErrorEl(this.rootEl);
 
-		this.railEl.hide();
+		this.hideRail();
 		this.registerDomEvent(this.railEl, 'scroll', () => this.onRailScroll());
 		/*
 		 * 휠은 **가로 뜻이 분명할 때만** 가로챈다(가로 스크롤 제스처·Shift). 세로 휠까지 먹으면 노트를
@@ -299,7 +332,7 @@ export class PlusGraphView extends BasesView {
 			this.legendEl.hide();
 			this.plotEl.hide();
 			// 플롯이 없으면 옮길 창도 없다 — 띠만 남으면 아무 데도 닿지 않는 컨트롤이 선다.
-			this.railEl.hide();
+			this.hideRail();
 			syncNoticeEl(this.noticeEl, NOTICE_NEEDS_PROPERTIES);
 			return;
 		}
@@ -307,6 +340,8 @@ export class PlusGraphView extends BasesView {
 		this.plan = this.collect(xProperty, properties);
 		this.legendEl.show();
 		this.plotEl.show();
+		// 높이를 먼저 심는다 — 자리 잡기가 잰 상자에서 축을 세우므로 순서가 뒤바뀌면 한 박자 늦게 반영된다.
+		this.syncPlotHeight();
 		this.layout(this.plan);
 		syncNoticeEl(this.noticeEl, this.noticeFor(this.plan));
 	}
@@ -409,6 +444,17 @@ export class PlusGraphView extends BasesView {
 					: t('{{count}} rows have no X value and are not drawn.', { count: plan.skipped })
 			);
 		}
+		/*
+		 * 범위를 좁히면 밖의 값은 **잘려 사라진다.** 몇 개가 빠졌는지 알리지 않으면 화면이 데이터를
+		 * 감춘 채 말이 없다 — 위 "X 값이 없는 행" 안내와 같은 결이다.
+		 */
+		if (this.outOfRange > 0) {
+			lines.push(
+				this.outOfRange === 1
+					? t('1 value is outside the Y range and is not drawn.')
+					: t('{{count}} values are outside the Y range and are not drawn.', { count: this.outOfRange })
+			);
+		}
 
 		return lines.length === 0 ? null : lines.join(' ');
 	}
@@ -443,7 +489,9 @@ export class PlusGraphView extends BasesView {
 		}
 
 		// y 축은 **높이만** 보고 서므로 먼저 세운다 — 그 눈금 글자가 왼쪽 여백을 정한다.
-		const yAxis = buildValueAxis(values, Math.max(2, Math.floor((bottom - top) / Y_TICK_SLOT)), locale);
+		const yAxis = buildValueAxis(values, Math.max(2, Math.floor((bottom - top) / Y_TICK_SLOT)), locale, this.valueRange());
+		// 축 밖으로 밀려난 값의 개수 — 안내 띠가 이 수를 말한다(1.1 그래프-1).
+		this.outOfRange = values.reduce((count, value) => count + (value < yAxis.min || value > yAxis.max ? 1 : 0), 0);
 		/*
 		 * 왼쪽 여백은 **눈금 글자 폭만큼**이다(A2 — 36px 은 기본값이지 상한이 아니다). 고정으로 두면
 		 * 값이 커졌을 때 맨 위 눈금(`6,000`)의 앞자리가 뷰 밖으로 잘린다(헤드리스 실측 — 400행 화면).
@@ -462,9 +510,47 @@ export class PlusGraphView extends BasesView {
 		this.syncLegend(plan.series);
 		this.syncGrid(yAxis, yOf, left, right);
 		this.syncAxis(xAxis, xOf, left, right, bottom);
-		// 선은 플롯 구간에서 잘린다 — 창 밖으로 뻗으면 y 눈금 글자와 뷰 바깥까지 덧칠한다.
-		this.syncSeries(plan, shown, xOf, yOf, { from: left, to: right });
+		/*
+		 * 선은 플롯 상자에서 잘린다 — 밖으로 뻗으면 y 눈금 글자와 뷰 바깥까지 덧칠한다.
+		 * 가로는 x 창(확정분), 세로는 y 범위다(1.1 그래프-1). **세로 스크롤은 두지 않는다** — x 축에 이미
+		 * 창과 스크롤 레일이 있어 두 축이 각각 스크롤하면 조작이 헷갈린다.
+		 */
+		this.syncSeries(plan, shown, xOf, yOf, { from: left, to: right, top, bottom });
 		this.syncRail(plan, right - left, left, width);
+	}
+
+	/**
+	 * y 축이 감쌀 구간(1.1 그래프-1). 안 정했으면 `zero` 라 지금까지의 화면 그대로다.
+	 * `manual` 인데 한쪽만 적었으면 그쪽만 고정되고 나머지 끝은 데이터가 정한다.
+	 */
+	private valueRange(): ValueRange {
+		const stored = this.config.get(Y_RANGE_KEY);
+		const mode: ValueRangeMode =
+			stored === 'data' || stored === 'manual' || stored === 'zero' ? stored : 'zero';
+
+		return { mode, min: this.readNumber(Y_MIN_KEY), max: this.readNumber(Y_MAX_KEY) };
+	}
+
+	/** 옵션 칸의 숫자. 비었거나 숫자가 아니면 null 이고 그 자리는 자동으로 남는다. */
+	private readNumber(key: string): number | null {
+		const raw = this.config.get(key);
+		if (raw === null || raw === undefined || raw === '') return null;
+
+		const value = Number(raw);
+
+		return Number.isFinite(value) ? value : null;
+	}
+
+	/**
+	 * 플롯 높이(px). 안 정했으면 CSS 가 정한다 — 변수를 지우면 `is-sized` 도 빠져 지금 선언 그대로다.
+	 * `setCssProps` 를 써야 한다: `setCssStyles` 는 `--x` 커스텀 속성을 조용히 버린다.
+	 */
+	private syncPlotHeight(): void {
+		const height = this.readNumber(PLOT_HEIGHT_KEY);
+		const sized = height !== null && height > 0;
+
+		this.plotEl.toggleClass('is-sized', sized);
+		this.plotEl.setCssProps({ '--bases-plus-graph-height': sized ? `${height}px` : '' });
 	}
 
 	private buildXAxis(plan: GraphPlan, width: number, locale: string): Axis {
@@ -632,7 +718,7 @@ export class PlusGraphView extends BasesView {
 		shown: GraphSeries[],
 		xOf: (value: number) => number,
 		yOf: (value: number) => number,
-		clip: { from: number; to: number }
+		clip: { from: number; to: number; top: number; bottom: number }
 	): void {
 		const connect = this.config.get(MISSING_VALUES_KEY) === 'connect';
 		const mode = this.readShowDots();
@@ -664,8 +750,13 @@ export class PlusGraphView extends BasesView {
 					return;
 				}
 
-				// 창 밖의 점은 그리지 않는다 — 선은 경계에서 잘리는데 점만 남으면 축 밖에 떠 있게 된다.
+				/*
+				 * 상자 밖의 점은 그리지 않는다 — 선은 경계에서 잘리는데 점만 남으면 축 밖에 떠 있게 된다.
+				 * **세로도 함께 본다**(1.1 그래프-1): y 범위를 좁히면 밖의 점이 눈금 글자 위나 범례 자리에
+				 * 찍힌다. 점에는 선과 달리 클립이 없어 여기서 거르는 것이 유일한 길이다.
+				 */
 				if (points[index].x < clip.from - 0.5 || points[index].x > clip.to + 0.5) return;
+				if (points[index].y < clip.top - 0.5 || points[index].y > clip.bottom + 0.5) return;
 
 				const slot = plan.slots[point.slot];
 				const dot = this.getDot(used++);
@@ -709,11 +800,12 @@ export class PlusGraphView extends BasesView {
 
 		// 창이 없거나 데이터보다 넓으면 움직일 것이 없다 — 띠를 세우지 않는다.
 		if (size === null || span <= 0 || size >= span) {
-			this.railEl.hide();
+			this.hideRail();
 			return;
 		}
 
 		this.railEl.show();
+		this.railShown = true;
 		// 띠는 축과 나란히 선다 — 왼쪽 눈금 글자 자리만큼 안쪽에서 시작한다(그 폭은 눈금이 정한다).
 		this.railEl.setCssProps({
 			'--bases-plus-graph-rail-start': `${left}px`,
@@ -725,6 +817,11 @@ export class PlusGraphView extends BasesView {
 		const target = Math.round(max * this.windowAt);
 		// 우리 상태가 정본이다 — 띠는 입력 장치라 계산된 자리로 맞춰 둔다(스크롤 이벤트는 같은 값이면 조용하다).
 		if (max > 0 && Math.abs(numberOf(this.railEl, 'scrollLeft') - target) > 1) this.setRailScroll(target);
+	}
+
+	private hideRail(): void {
+		this.railEl.hide();
+		this.railShown = false;
 	}
 
 	private setRailScroll(value: number): void {
@@ -753,7 +850,7 @@ export class PlusGraphView extends BasesView {
 	 * 휠로 창을 옮긴다. **가로 뜻이 분명할 때만** 가로챈다 — 세로 휠은 노트·뷰의 스크롤로 그대로 넘긴다.
 	 */
 	private onWheel(evt: WheelEvent): void {
-		if (this.railEl.hidden) return;
+		if (!this.railShown) return;
 
 		const horizontal = evt.shiftKey ? evt.deltaY : evt.deltaX;
 		if (horizontal === 0 || (!evt.shiftKey && Math.abs(evt.deltaX) <= Math.abs(evt.deltaY))) return;
@@ -824,6 +921,8 @@ export class PlusGraphView extends BasesView {
 
 		try {
 			this.layout(plan);
+			// 높이가 달라지면 눈금 수가 달라져 축의 끝도 움직인다 — 잘린 값의 수가 바뀌므로 띠를 다시 쓴다.
+			syncNoticeEl(this.noticeEl, this.noticeFor(plan));
 		} catch (error) {
 			console.error('Bases Plus: laying out the graph failed.', error);
 			showViewError(this.errorEl);
@@ -924,6 +1023,25 @@ export function graphViewOptions(): BasesAllOptions[] {
 			// 한 줄에 하나씩, **그리는 시리즈와 같은 순서**다. 범례가 그 순서를 그대로 보여 준다.
 			displayName: t('Units'),
 		},
+		/*
+		 * y 범위(1.1 그래프-1) — 드롭다운 하나 + 칸 둘이다. 칸 셋(min·max·0포함 토글)보다 읽기 쉽고,
+		 * **비우면 지금 동작 그대로**라 쓰던 base 가 안 바뀐다.
+		 */
+		{
+			type: 'dropdown',
+			key: Y_RANGE_KEY,
+			displayName: t('Y range'),
+			default: 'zero',
+			options: translateChoices(Y_RANGE_CHOICES),
+		},
+		// 한쪽만 적어도 된다 — 적은 쪽만 고정되고 나머지 끝은 데이터가 정한다.
+		{ type: 'text', key: Y_MIN_KEY, displayName: t('Y min'), placeholder: t('Auto') },
+		{ type: 'text', key: Y_MAX_KEY, displayName: t('Y max'), placeholder: t('Auto') },
+		/*
+		 * 높이(px) — 마스터 의견 "세로를 얼마의 크기로 잡을지도 결정이 되어야 할 거 같다".
+		 * 비우면 지금 CSS 가 정한다(임베드에서는 그 상자 높이, 탭에서는 남은 자리).
+		 */
+		{ type: 'text', key: PLOT_HEIGHT_KEY, displayName: t('Plot height'), placeholder: t('Auto') },
 		{ type: 'dropdown', key: SHOW_DOTS_KEY, displayName: t('Show dots'), default: 'auto', options: translateChoices(SHOW_DOTS_CHOICES) },
 		{
 			type: 'dropdown',
@@ -958,4 +1076,15 @@ export function registerPlusGraphView(plugin: Plugin): boolean {
 	return plugin.registerBasesView(PLUS_GRAPH_VIEW_TYPE, createPlusGraphRegistration());
 }
 
-export { X_PROPERTY_KEY, X_WINDOW_KEY, UNITS_KEY, SHOW_DOTS_KEY, MISSING_VALUES_KEY, OPEN_MODE_KEY };
+export {
+	X_PROPERTY_KEY,
+	X_WINDOW_KEY,
+	UNITS_KEY,
+	SHOW_DOTS_KEY,
+	MISSING_VALUES_KEY,
+	OPEN_MODE_KEY,
+	Y_RANGE_KEY,
+	Y_MIN_KEY,
+	Y_MAX_KEY,
+	PLOT_HEIGHT_KEY,
+};

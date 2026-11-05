@@ -1,6 +1,8 @@
 'use strict';
 /**
- * 화면 실물 검증에 쓸 옵시디언 저작물(app.css·app.js)을 설치본에서 뽑아 `.assets/` 에 둔다.
+ * 화면 실물 검증에 쓸 옵시디언 저작물(app.css·app.js·enhance.js)을 설치본에서 뽑아 `.assets/` 에 둔다.
+ * 프리뷰(render.cjs)와 실브라우저 검증(test/realbrowser)이 함께 쓴다. enhance.js 는 옵시디언의 실물 DOM 확장
+ * (createDiv·hide …)이라 실브라우저 검증이 페이지에 그대로 싣는다.
  *
  * **뽑은 파일은 리포에 넣지 않는다** — 옵시디언 저작물이다. `.assets/` 는 .gitignore 대상이고,
  * 다른 머신·다른 버전에서는 이 스크립트를 다시 돌려 만든다.
@@ -17,7 +19,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const WANTED = ['app.css', 'app.js'];
+const WANTED = ['app.css', 'app.js', 'enhance.js'];
 const OUT_DIR = path.join(__dirname, '.assets');
 
 function defaultAsarPath() {
@@ -61,6 +63,8 @@ function extract(asarPath) {
 	}
 
 	fs.closeSync(fd);
+	// 어느 설치본에서 뽑았는지 남긴다 — 전후 수치는 같은 버전끼리만 비교한다. 실브라우저 검증이 머리에 찍는다.
+	fs.writeFileSync(path.join(OUT_DIR, 'SOURCE.txt'), `${path.basename(asarPath)}\n`);
 }
 
 const asarPath = process.argv[2] || defaultAsarPath();

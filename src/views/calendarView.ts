@@ -32,16 +32,21 @@ import type { EditableKind } from './cellEditor';
 import { collectValues } from './valueOrder';
 import {
 	COLOR_BY_KEY,
+	barColorCss,
 	barColorFor,
 	openBarColorModal,
 	readBarColors,
+	readDefaultColor,
 	resolveBarColors,
 	saveBarColors,
+	saveDefaultColor,
 } from './barColors';
+import type { BarColor } from './barColors';
 import { createErrorEl, createNoticeEl, showViewError, syncNoticeEl } from './viewShell';
 import { formatDateText, formatLikeText, parseDateText } from './dateText';
 import { atMidnight, screenLanguage, weekStartFor } from './timelineAxis';
 import {
+	CALENDAR_ITEM_CHOICES,
 	CALENDAR_MODE_CHOICES,
 	WEEK_START_CHOICES,
 	bucketByWeek,
@@ -50,7 +55,24 @@ import {
 	shiftPeriod,
 	weekdayNames,
 } from './calendarGrid';
-import type { CalendarItem, CalendarMode, CalendarPeriod, CalendarPlacement } from './calendarGrid';
+import type {
+	CalendarItem,
+	CalendarItemKinds,
+	CalendarMode,
+	CalendarPeriod,
+	CalendarPlacement,
+} from './calendarGrid';
+// 진행중 판정은 타임라인과 **같은 규칙·같은 키**를 쓴다(1.1 달력-6).
+import {
+	IN_PROGRESS_PROPERTY_KEY,
+	IN_PROGRESS_VALUE_KEY,
+	readInProgressRule,
+	resolveEnd,
+} from '../shared/inProgress';
+import { readConfigProperty } from '../shared/viewConfig';
+// 카드 한 장의 속성 목록은 **칸반 카드와 같은 모듈**이다(칸반 기준 C2).
+import { CARD_GLYPHS, createCardPropRow, openCardValueMenu, renderCardProps } from '../shared/cardBody';
+import type { CardPropRow, CardPropsHost } from '../shared/cardBody';
 import { CalendarTaskSource } from './calendarTasks';
 import type { CalendarTask } from './calendarTasks';
 import { openPeriodPicker } from './calendarPeriodPicker';
@@ -96,7 +118,8 @@ const NOTICE_EMBED_TALLER =
 	'This calendar is taller than the embed. Set a height on the embed or use week view.';
 
 /** 태스크 상태 글리프. 상태를 색이 아니라 **글리프가 말한다**(디자인 D2). */
-const TASK_GLYPHS: Record<string, string> = { todo: '☐', done: '☑', cancelled: '☒' };
+/** 글리프는 칸반 카드와 같은 것을 쓴다 — 같은 성격은 같은 모습이다. */
+const TASK_GLYPHS = CARD_GLYPHS;
 
 /** 속성 줄 표시 방식. 우리 컨트롤 이름이라 영어다(확정 D3-B). */
 const PROPERTY_DISPLAY_CHOICES: Record<string, string> = {
@@ -105,7 +128,6 @@ const PROPERTY_DISPLAY_CHOICES: Record<string, string> = {
 };
 
 /** 칩 안에서 **바로 고칠 수 있는 타입**(마스터 2차 10번). 나머지는 값을 보여 주기만 한다. */
-const INLINE_EDITABLE: EditableKind[] = ['list', 'date', 'datetime', 'checkbox'];
 
 /** 주 하나가 그리드로 선다 — **줄이 곧 행**이라 같은 줄의 높이가 구조적으로 하나가 된다(1차 16·22번). */
 interface WeekEl {
@@ -136,6 +158,8 @@ interface SlotEl {
 	itemEl: HTMLElement;
 	headEl: HTMLElement;
 	checkEl: HTMLElement;
+	/** 제목 앞자리가 체크박스가 아닐 때 서는 알약(1.1 달력-5). 둘 중 하나만 보인다. */
+	leadPillEl: HTMLElement;
 	itemTextEl: HTMLElement;
 	pillEl: HTMLElement;
 	propsEl: HTMLElement;
@@ -155,17 +179,8 @@ interface SlotEl {
 	weekStart: Date | null;
 }
 
-/** 칩 안 속성 한 줄. 값이 고칠 수 있는 타입이면 그 자리에서 편집기가 뜬다(2차 10번). */
-interface PropRow {
-	el: HTMLElement;
-	nameEl: HTMLElement;
-	valueEl: HTMLElement;
-	/** 체크박스 값은 **우리 글리프**로 그린다 — 코어 입력칸은 이 자리에서 찌그러진다(3차 4번 ⓒ·8번). */
-	checkEl: HTMLElement;
-	property: BasesPropertyId | null;
-	entry: BasesEntry | null;
-	kind: EditableKind | null;
-}
+/** 칩 안 속성 한 줄 — 칸반 카드와 같은 모듈이 만들고 채운다. */
+type PropRow = CardPropRow;
 
 /**
  * 드래그 한 번. 계약은 타임라인 그대로다 — 하루 스냅·Esc 취소·놓을 때 한 번 저장.
@@ -218,6 +233,9 @@ export class PlusCalendarView extends BasesView {
 	 */
 	private readonly expandedWeeks = new Set<number>();
 
+	/** 속성 목록 모듈이 뷰에게 받는 것들. 리스너는 뷰가 등록해 unload 때 함께 떨어진다. */
+	private readonly cardProps: CardPropsHost;
+
 	private readonly taskSource: CalendarTaskSource;
 	private taskMap = new Map<string, CalendarTask[]>();
 	/** 마지막으로 태스크를 모은 쿼리 결과. 결과가 갈리면 다시 모은다. */
@@ -249,16 +267,22 @@ export class PlusCalendarView extends BasesView {
 		this.rootEl = containerEl.createDiv({ cls: 'bases-plus-view is-calendar' });
 		this.calendarEl = this.rootEl.createDiv({ cls: 'bases-plus-calendar' });
 
-		// 머리 — 기간 이름과 그것을 바꾸는 컨트롤은 한 묶음이다(확정 1).
+		/*
+		 * 머리 — 기간 이름과 그것을 바꾸는 컨트롤은 한 묶음이다(확정 1). **그 묶음째 오른쪽으로 간다**
+		 * (1.1 달력-7): 컨트롤이 한쪽에 모여 눈이 한 번만 이동한다. 확정 1 은 지켜진다 —
+		 * 둘을 떼지 않고 자리만 옮겼다.
+		 */
 		const headEl = this.calendarEl.createDiv({ cls: 'bases-plus-cal-head' });
+		// 오른쪽 끝 컨트롤은 한 상자에 묶는다 — 팔레트가 감춰져도 세그먼트 자리가 흔들리지 않는다.
+		const toolsEl = headEl.createDiv({ cls: 'bases-plus-cal-tools' });
 		// 이름을 누르면 년·월을 고른다(마스터 1차 요청). 누를 수 있는 것이라 버튼 어휘를 쓴다.
-		this.periodEl = headEl.createEl('button', {
+		this.periodEl = toolsEl.createEl('button', {
 			cls: 'bases-plus-cal-period',
 			attr: { type: 'button', 'aria-label': t('Choose month') },
 		});
 		this.registerDomEvent(this.periodEl, 'click', () => this.pickPeriod());
 
-		const navEl = headEl.createDiv({ cls: 'bases-plus-cal-nav' });
+		const navEl = toolsEl.createDiv({ cls: 'bases-plus-cal-nav' });
 		this.createNavButton(navEl, 'lucide-chevron-left', t('Previous period'), () => this.step(-1));
 		// 문구 버튼은 확정분 `Show all (N)` 과 같은 어휘다 — 같은 성격이라 같은 모습이어야 한다.
 		const todayEl = navEl.createEl('button', {
@@ -273,8 +297,6 @@ export class PlusCalendarView extends BasesView {
 		 * 색표 진입점 — 공개 뷰 옵션에 버튼 종류가 없어(타임라인이 푸터에 둔 것과 같은 사정) 머리에 둔다.
 		 * `Color by` 가 비면 고를 값이 없어 버튼 자체를 감춘다.
 		 */
-		// 오른쪽 끝 컨트롤은 한 상자에 묶는다 — 팔레트가 감춰져도 세그먼트 자리가 흔들리지 않는다.
-		const toolsEl = headEl.createDiv({ cls: 'bases-plus-cal-tools' });
 		this.colorButtonEl = toolsEl.createEl('button', {
 			cls: 'bases-plus-cal-tool clickable-icon',
 			attr: { type: 'button', 'aria-label': t('Item colors') },
@@ -319,6 +341,20 @@ export class PlusCalendarView extends BasesView {
 			this.taskData = null;
 			this.onDataUpdated();
 		});
+
+		// getter 안의 `this` 는 host 객체라 뷰를 따로 잡아 둔다.
+		const self = this;
+
+		this.cardProps = {
+			app: this.app,
+			// `config` 는 팩토리가 끝난 뒤에 붙으므로 **읽을 때** 본다(생성자에서 잡으면 undefined 다).
+			get config() {
+				return self.config;
+			},
+			refresh: () => this.onDataUpdated(),
+			openValueMenu: (entry, property, evt) => this.openValueMenu(entry, property, evt),
+			bind: (el, type, callback) => this.registerDomEvent(el, type, callback),
+		};
 	}
 
 	onunload(): void {
@@ -373,9 +409,6 @@ export class PlusCalendarView extends BasesView {
 
 	private syncHead(period: CalendarPeriod, mode: CalendarMode): void {
 		this.periodEl.setText(period.title);
-		// 고를 값이 없는 대화상자를 열 수 없게 한다 — `Color by` 가 비면 요소 자체가 없다(타임라인 J1).
-		if (this.readProperty(COLOR_BY_KEY)) this.colorButtonEl.show();
-		else this.colorButtonEl.hide();
 		this.modeEls.forEach((el, key) => el.toggleClass('is-active', key === mode));
 		this.calendarEl.toggleClass('is-week', mode === 'week');
 		this.calendarEl.toggleClass('is-wrap', this.config.get(WRAP_KEY) === true);
@@ -447,8 +480,15 @@ export class PlusCalendarView extends BasesView {
 			this.gridEl.appendChild(weekEl.el);
 		});
 
+		/*
+		 * 풀에 남은 주는 **데이터도 비운다**(첫 날짜·칸의 항목). 찾기(`dayAt`·`slotFor`)가 요소의 `.hidden` 을
+		 * 보면 안 된다 — 실물 `hide()` 는 `style.display` 만 바꿔 `.hidden` 이 늘 거짓이다(1.15.0 enhance.js).
+		 */
 		for (let i = period.weeks.length; i < this.weekEls.length; i++) {
-			this.weekEls[i].el.hide();
+			const week = this.weekEls[i];
+			week.firstDate = null;
+			for (const slot of week.slots) slot.item = null;
+			week.el.hide();
 		}
 	}
 
@@ -605,6 +645,17 @@ export class PlusCalendarView extends BasesView {
 				cls: 'bases-plus-cal-check-box',
 				attr: { type: 'button', 'aria-label': t('Toggle checkbox') },
 			}),
+			/*
+			 * 제목 앞이 체크박스가 아닐 때 서는 알약(1.1 달력-5). 오른쪽 값 알약과 **같은 그림·같은 동작**이고
+			 * 폭 상한만 좁다 — 왼쪽이 길면 제목이 통째로 사라진다.
+			 *
+			 * 클래스는 따로 둔다. 같은 클래스를 두 자리에 쓰면 "값 알약"을 가리키는 선택자가 둘을 다 잡아
+			 * 어느 쪽을 잰 것인지 알 수 없게 된다(하네스·프리뷰 probe 가 그 자리를 이름으로 찾는다).
+			 */
+			leadPillEl: headEl.createEl('button', {
+				cls: 'bases-plus-cal-lead-pill',
+				attr: { type: 'button', 'aria-label': t('Change value') },
+			}),
 			itemTextEl: headEl.createSpan({ cls: 'bases-plus-cal-item-text' }),
 			pillEl: headEl.createEl('button', {
 				cls: 'bases-plus-cal-item-pill',
@@ -624,6 +675,7 @@ export class PlusCalendarView extends BasesView {
 
 		taskEl.hide();
 		slot.checkEl.hide();
+		slot.leadPillEl.hide();
 		slot.pillEl.hide();
 		slot.propsEl.hide();
 		slot.startHandleEl.hide();
@@ -667,15 +719,9 @@ export class PlusCalendarView extends BasesView {
 			evt.stopPropagation();
 			void this.toggleCheck(slot.item);
 		});
-		this.registerDomEvent(slot.pillEl, 'click', (evt) => {
-			const property = this.readProperty(LIST_KEY);
-			const entry = slot.item ? this.entries.get(slot.item.id) : null;
-			if (!property || !entry) return;
-
-			evt.preventDefault();
-			evt.stopPropagation();
-			this.openValueMenu(entry, property, evt);
-		});
+		this.registerDomEvent(slot.pillEl, 'click', (evt) => this.pickPillValue(slot, LIST_KEY, evt));
+		// 제목 앞 알약도 **그 자리에서 고친다** — 오른쪽 알약과 같은 메뉴다(1.1 달력-5).
+		this.registerDomEvent(slot.leadPillEl, 'click', (evt) => this.pickPillValue(slot, CHECKBOX_KEY, evt));
 
 		return slot;
 	}
@@ -729,31 +775,35 @@ export class PlusCalendarView extends BasesView {
 		slot.itemTextEl.setText(item.label);
 		slot.itemEl.toggleClass('is-clipped-start', placement.clippedStart);
 		slot.itemEl.toggleClass('is-clipped-end', placement.clippedEnd);
+		// 오늘까지 늘린 구간은 **끝이 값이 아니다** — 점선으로 구분하고 아래에서 손잡이도 감춘다(1.1 달력-6).
+		slot.itemEl.toggleClass('is-open-ended', item.extended && !placement.clippedEnd);
 
 		const entry = this.entries.get(item.id) ?? null;
 
 		this.paintItem(slot, entry, context);
 		this.renderHandles(slot, placement);
-		this.renderCheckbox(slot, entry, context);
+		this.renderLead(slot, entry, context);
 		this.renderPill(slot, entry, context);
 		this.renderProperties(slot, entry, properties, context);
 	}
 
 	/**
 	 * 칩 색 — **타임라인 막대의 산식 그대로다**(확정 8-1: 옅은 채움 + 왼쪽 3px 띠).
-	 * `Color by` 를 안 정하면 색이 없다 — 마스터 2차 8번("기본값도 배경색이 거의 없었으면")대로
-	 * 아주 옅은 바탕만 남기고 글자는 본문색이다.
+	 * `Color by` 도 기본 색도 안 정하면 색이 없다 — 마스터 2차 8번("기본값도 배경색이 거의 없었으면")대로
+	 * 아주 옅은 바탕만 남기고 글자는 본문색이다. **기본 색을 정하면 그때부터 타임라인과 같은 모습**이다
+	 * (1.1 공통-2).
 	 */
 	private paintItem(slot: SlotEl, entry: BasesEntry | null, context: SlotContext): void {
-		const slotIndex =
+		const found =
 			entry && context.colorProperty
 				? barColorFor(entry, context.colorProperty, context.colorOrder, context.colors)
 				: null;
+		const color = found ?? context.defaultColor;
 
-		slot.itemEl.toggleClass('is-tinted', slotIndex !== null);
-		slot.itemEl.setCssProps({ '--bases-plus-cal-color': slotIndex === null ? '' : `var(--bases-plus-series-${slotIndex})` });
+		slot.itemEl.toggleClass('is-tinted', color !== null);
+		slot.itemEl.setCssProps({ '--bases-plus-cal-color': barColorCss(color) });
 		// 띠는 **막대가 실제로 시작하는 조각에만** 선다 — 주 경계에서 잘린 쪽은 그 기간의 시작이 아니다.
-		slot.itemEl.toggleClass('is-band', slotIndex !== null && !slot.itemEl.hasClass('is-clipped-start'));
+		slot.itemEl.toggleClass('is-band', color !== null && !slot.itemEl.hasClass('is-clipped-start'));
 	}
 
 	/**
@@ -763,11 +813,16 @@ export class PlusCalendarView extends BasesView {
 	private renderHandles(slot: SlotEl, placement: CalendarPlacement): void {
 		const draggable = placement.item.kind === 'file' && this.readProperty(START_DATE_KEY) !== null;
 		const hasEnd = this.readProperty(END_DATE_KEY) !== null;
+		/*
+		 * 오늘까지 늘린 끝에는 손잡이를 두지 않는다(1.1 달력-6). 그 자리는 **실제 값이 아니라 우리가 그린 것**이라
+		 * 끌면 사용자가 정하지 않은 종료일이 오늘 근처 날짜로 써진다.
+		 */
+		const openEnded = placement.item.extended;
 
 		if (draggable && !placement.clippedStart) slot.startHandleEl.show();
 		else slot.startHandleEl.hide();
 
-		if (draggable && hasEnd && !placement.clippedEnd) slot.endHandleEl.show();
+		if (draggable && hasEnd && !openEnded && !placement.clippedEnd) slot.endHandleEl.show();
 		else slot.endHandleEl.hide();
 	}
 
@@ -783,162 +838,40 @@ export class PlusCalendarView extends BasesView {
 		properties: BasesPropertyId[],
 		context: SlotContext
 	): void {
-		if (!entry || properties.length === 0) {
-			slot.propsEl.hide();
-			this.clearRows(slot, 0);
-			return;
-		}
+		// 줄을 채우는 것은 **칸반 카드와 같은 모듈**이다(칸반 기준 C2 — 같은 값을 두 화면이 다르게 그리지 않는다).
+		const used = renderCardProps(this.cardProps, slot.propsEl, slot.propRows, entry, properties, {
+			namesShown: context.namesShown,
+			showEmpty: context.showEmpty,
+		});
 
-		let used = 0;
-
-		for (const property of properties) {
-			const text = readEditableValue(entry, property);
-			// 빈 값 줄은 기본으로 접는다 — 켜면 자리를 지켜 어떤 속성이 비었는지가 보인다(2차 10번).
-			if (text === '' && !context.showEmpty) continue;
-
-			const row = this.getRow(slot, used++);
-
-			row.property = property;
-			row.entry = entry;
-			row.kind = this.inlineKind(property, entry, text);
-			row.el.show();
-			row.el.toggleClass('is-editable', row.kind !== null);
-
-			if (context.namesShown) {
-				row.nameEl.show();
-				row.nameEl.setText(this.config.getDisplayName(property));
-			} else {
-				row.nameEl.hide();
-			}
-
-			row.valueEl.empty();
-			/*
-			 * 두 타입만 **직접 그린다.**
-			 * ① 체크박스 — 코어 렌더러의 `input` 이 이 자리에서 16×0 으로 찌그러지거나 열 폭만큼 늘어난
-			 *    저대비 상자가 된다(3차 4번 ⓒ·8번 실측). 제목 앞 체크박스와 같은 글리프로 통일한다.
-			 * ② 날짜 — 분절 입력칸이라 폭이 111px 에서 줄지 않는데 값 자리는 53px 까지 좁아져 잘린다.
-			 * 나머지 타입은 확정분대로 `renderTo` 를 태운다(링크·태그는 좁은 자리에서도 온전하다).
-			 */
-			row.checkEl = row.valueEl.createSpan({ cls: 'bases-plus-cal-prop-check' });
-			if (row.kind === 'checkbox') {
-				row.checkEl.show();
-				row.checkEl.setText(text === 'true' ? TASK_GLYPHS.done : TASK_GLYPHS.todo);
-				row.checkEl.toggleClass('is-checked', text === 'true');
-			} else {
-				row.checkEl.hide();
-
-				if (text !== '' && (row.kind === 'date' || row.kind === 'datetime')) row.valueEl.createSpan({ cls: 'bases-plus-cal-prop-text', text });
-				else if (text !== '') renderValue(this.app, entry, property, row.valueEl);
-				// 빈 값은 그릴 것이 없어 자리가 사라진다 — 줄을 세우기로 했으면 자리는 남겨야 한다.
-				else row.valueEl.createSpan({ cls: 'bases-plus-cal-prop-empty', text: '—' });
-			}
-
-			/*
-			 * 이름을 감춘 방식에서는 **어떤 속성인지 툴팁이 답한다**(3차 6번의 모호함 처리).
-			 * 빈 값이면 `—` 만 남아 더욱 그렇다 — 값 위에 속성 이름을 달아 둔다.
-			 */
-			if (context.namesShown) row.valueEl.removeAttribute('aria-label');
-			else row.valueEl.setAttr('aria-label', this.config.getDisplayName(property));
-		}
-
-		slot.propsEl.toggleClass('is-values-only', !context.namesShown);
 		if (used === 0) slot.propsEl.hide();
 		else slot.propsEl.show();
-
-		this.clearRows(slot, used);
-	}
-
-	/** 칩 안에서 바로 고칠 수 있는 타입인지 — 목록형·날짜·체크박스만이다(2차 10번). */
-	private inlineKind(property: BasesPropertyId, entry: BasesEntry, current: string): EditableKind | null {
-		if (!String(property).startsWith('note.')) return null;
-
-		const kind = resolveEditableKind(this.app, property, valueTypeOf(entry, property), current);
-
-		return INLINE_EDITABLE.indexOf(kind) === -1 ? null : kind;
-	}
-
-	private clearRows(slot: SlotEl, from: number): void {
-		for (let i = from; i < slot.propRows.length; i++) {
-			slot.propRows[i].property = null;
-			slot.propRows[i].entry = null;
-			slot.propRows[i].el.hide();
-		}
-	}
-
-	private getRow(slot: SlotEl, index: number): PropRow {
-		while (slot.propRows.length <= index) slot.propRows.push(this.createRow(slot));
-
-		return slot.propRows[index];
 	}
 
 	private createRow(slot: SlotEl): PropRow {
-		const el = slot.propsEl.createDiv({ cls: 'bases-plus-cal-item-prop' });
-		// **이름을 먼저 만든다** — 그리드 열은 DOM 순서가 정하므로 값이 앞서면 두 칸이 뒤바뀐다.
-		const nameEl = el.createSpan({ cls: 'bases-plus-cal-prop-name' });
-		const valueEl = el.createSpan({ cls: 'bases-plus-cal-prop-value bases-rendered-value' });
-		const row: PropRow = {
-			el,
-			nameEl,
-			valueEl,
-			checkEl: valueEl.createSpan({ cls: 'bases-plus-cal-prop-check' }),
-			property: null,
-			entry: null,
-			kind: null,
-		};
-
-		row.checkEl.hide();
-
-		// 값 클릭은 **수정**이지 열기가 아니다 — 칩 클릭(열기)으로 새지 않게 여기서 끊는다.
-		this.registerDomEvent(row.valueEl, 'click', (evt) => {
-			if (!row.property || !row.entry || row.kind === null) return;
-
-			evt.preventDefault();
-			evt.stopPropagation();
-			this.editProperty(row, evt);
-		});
-
-		return row;
+		return createCardPropRow(this.cardProps, slot.propsEl);
 	}
 
-	/** 쓰기는 **표 셀 편집과 같은 공개 경로**다 — 같은 값이 뷰마다 다르게 저장되면 안 된다. */
-	private editProperty(row: PropRow, evt: MouseEvent): void {
-		const { property, entry, kind } = row;
-		const file = entry?.file;
-		if (!property || !entry || !file || kind === null) return;
-
-		const current = readEditableValue(entry, property);
-
-		if (kind === 'checkbox') {
-			void toggleCheckbox(this.app, file, property, current === 'true').then(() => this.onDataUpdated());
-			return;
-		}
-
-		if (kind === 'list') {
-			this.openValueMenu(entry, property, evt);
-			return;
-		}
-
-		row.valueEl.empty();
-		beginCellEdit({
-			app: this.app,
-			file,
-			property,
-			kind,
-			el: row.valueEl,
-			current,
-			entry,
-			onDone: () => this.onDataUpdated(),
-		});
-	}
-
-	/** 제목 앞 체크박스 — 누르면 그 자리에서 뒤집는다(표의 체크박스 셀과 같은 쓰기 경로). */
-	private renderCheckbox(slot: SlotEl, entry: BasesEntry | null, context: SlotContext): void {
-		if (!entry || !context.checkbox) {
+	/**
+	 * 제목 앞자리(1.1 달력-5). 고른 속성이 **체크박스면 글리프**로 서고 누르면 그 자리에서 뒤집힌다.
+	 * 그 밖의 속성이면 오른쪽 값 알약과 같은 알약이 서고 누르면 값 메뉴가 뜬다 — 둘 중 하나만 보인다.
+	 */
+	private renderLead(slot: SlotEl, entry: BasesEntry | null, context: SlotContext): void {
+		if (!entry || !context.lead) {
 			slot.checkEl.hide();
+			slot.leadPillEl.hide();
 			return;
 		}
 
-		const raw = readEditableValue(entry, context.checkbox);
+		const raw = readEditableValue(entry, context.lead);
+
+		if (!context.leadIsCheckbox) {
+			slot.checkEl.hide();
+			this.fillPill(slot.leadPillEl, raw);
+			return;
+		}
+
+		slot.leadPillEl.hide();
 		/*
 		 * **속성이 없는 노트에는 기본으로 안 세운다**(2차 11번 하위). 없는 속성 자리에 컨트롤을 두면
 		 * 눌렀을 때 그 노트에 없던 키가 생긴다 — 켜는 옵션은 두되 기본은 안 만드는 쪽이다.
@@ -962,10 +895,24 @@ export class PlusCalendarView extends BasesView {
 			return;
 		}
 
-		const text = readEditableValue(entry, context.list);
+		this.fillPill(slot.pillEl, readEditableValue(entry, context.list));
+	}
 
-		slot.pillEl.show();
-		slot.pillEl.setText(text === '' ? '—' : text);
+	/** 알약 하나를 채운다 — 제목 앞자리와 오른쪽이 **같은 글자 규칙**을 쓴다(빈 값은 `—`). */
+	private fillPill(el: HTMLElement, text: string): void {
+		el.show();
+		el.setText(text === '' ? '—' : text);
+	}
+
+	/** 알약을 눌렀을 때 — 그 속성의 값 메뉴를 연다. 제목 앞 알약과 오른쪽 알약이 같은 길을 쓴다. */
+	private pickPillValue(slot: SlotEl, key: string, evt: MouseEvent): void {
+		const property = this.readProperty(key);
+		const entry = slot.item ? this.entries.get(slot.item.id) : null;
+		if (!property || !entry) return;
+
+		evt.preventDefault();
+		evt.stopPropagation();
+		this.openValueMenu(entry, property, evt);
 	}
 
 	/**
@@ -975,13 +922,17 @@ export class PlusCalendarView extends BasesView {
 		const colorProperty = this.readProperty(COLOR_BY_KEY);
 		const order = colorProperty ? collectValues(this.data?.data ?? [], colorProperty, Array.from(readBarColors(this.config).keys())) : [];
 
+		const lead = this.readProperty(CHECKBOX_KEY);
+
 		return {
-			checkbox: this.readProperty(CHECKBOX_KEY),
+			lead,
+			leadIsCheckbox: isCheckboxProperty(this.app, lead),
 			checkboxWhenMissing: this.config.get(CHECKBOX_MISSING_KEY) === true,
 			list: this.readProperty(LIST_KEY),
 			colorProperty,
 			colorOrder: order,
-			colors: colorProperty ? resolveBarColors(order, readBarColors(this.config)) : new Map<string, number>(),
+			colors: colorProperty ? resolveBarColors(order, readBarColors(this.config)) : new Map<string, BarColor>(),
+			defaultColor: readDefaultColor(this.config),
 			namesShown: this.config.get(PROPERTY_DISPLAY_KEY) !== 'values',
 			showEmpty: this.config.get(SHOW_EMPTY_KEY) === true,
 		};
@@ -989,19 +940,24 @@ export class PlusCalendarView extends BasesView {
 
 	/**
 	 * 색표 대화상자 — **타임라인의 그것을 그대로 연다**(같은 모듈·같은 저장 키). 두 뷰가 같은 base 에서
-	 * 같은 값에 다른 색을 주면 안 된다.
+	 * 같은 값에 다른 색을 주면 안 된다. `Color by` 가 비어도 연다 — 기본 색 줄이 그 안에 있다(1.1 공통-2).
 	 */
 	private openItemColors(): void {
 		const property = this.readProperty(COLOR_BY_KEY);
-		if (!property) return;
 
 		openBarColorModal({
 			app: this.app,
-			title: this.config.getDisplayName(property),
-			values: collectValues(this.data?.data ?? [], property, Array.from(readBarColors(this.config).keys())),
+			title: property ? this.config.getDisplayName(property) : t('Item colors'),
+			values: property ? collectValues(this.data?.data ?? [], property, Array.from(readBarColors(this.config).keys())) : [],
 			colors: readBarColors(this.config),
+			defaultColor: readDefaultColor(this.config),
+			hasProperty: property !== null,
 			onChange: (colors) => {
 				saveBarColors(this.config, colors);
+				this.onDataUpdated();
+			},
+			onDefaultChange: (color) => {
+				saveDefaultColor(this.config, color);
 				this.onDataUpdated();
 			},
 		});
@@ -1026,31 +982,15 @@ export class PlusCalendarView extends BasesView {
 
 	/** 목록형 값 고르기 — 칩의 알약과 속성 줄이 **같은 메뉴**를 쓴다. */
 	private openValueMenu(entry: BasesEntry, property: BasesPropertyId, evt: MouseEvent): void {
-		const file = entry.file;
-		if (!file) return;
-
-		const current = readEditableValue(entry, property);
-		const values = collectValues(this.data?.data ?? [], property, []);
-		const menu = new Menu();
-		// 목록 타입이면 배열로 써야 프론트매터가 네이티브와 같은 모양이 된다(항목 추가와 같은 판단).
-		const asList = isListProperty(this.app, property);
-
-		for (const value of values) {
-			menu.addItem((menuItem) =>
-				menuItem
-					.setTitle(value)
-					.setChecked(value === current)
-					.onClick(() => {
-						void writeValue(this.app, file, property, asList ? [value] : value).then(() =>
-							this.onDataUpdated()
-						);
-					})
-			);
-		}
-
-		if (values.length === 0) menu.addItem((menuItem) => menuItem.setTitle(t('No values yet')).setDisabled(true));
-
-		menu.showAtMouseEvent(evt);
+		// 메뉴는 **칸반 카드와 같은 모듈**이다 — 같은 값 후보를 두 화면이 다르게 내지 않는다.
+		openCardValueMenu({
+			app: this.app,
+			entries: this.data?.data ?? [],
+			entry,
+			property,
+			evt,
+			onDone: () => this.onDataUpdated(),
+		});
 	}
 
 	// ── 드래그 (2·3차 요청 — 타임라인 계약 그대로) ─────────────────────────────────
@@ -1061,7 +1001,7 @@ export class PlusCalendarView extends BasesView {
 	 */
 	private dayAt(clientX: number, clientY: number): Date | null {
 		for (const week of this.weekEls) {
-			if (week.el.hidden || !week.firstDate) continue;
+			if (!week.firstDate) continue;
 
 			const box = rectOf(week.el);
 			if (!box || box.width <= 0) continue;
@@ -1079,7 +1019,8 @@ export class PlusCalendarView extends BasesView {
 	private slotFor(itemId: string): SlotEl | null {
 		for (const week of this.weekEls) {
 			for (const slot of week.slots) {
-				if (!slot.el.hidden && slot.item?.id === itemId) return slot;
+				// 감춘 칸은 항목이 비어 있다(주 안의 남는 칸·풀에 남은 주 모두) — 항목으로만 가린다.
+				if (slot.item?.id === itemId) return slot;
 			}
 		}
 
@@ -1262,27 +1203,41 @@ export class PlusCalendarView extends BasesView {
 		if (startProperty === null) return out;
 
 		const entries = this.data?.data ?? [];
+		const kinds = this.getItemKinds();
+		const rule = readInProgressRule(this.config);
+		const today = atMidnight(new Date());
 
 		entries.forEach((entry, index) => {
 			const start = entryDate(entry, startProperty);
 			const file = entry.file;
 			if (!start || !file) return;
 
-			const end = entryDate(entry, endProperty);
-
+			// 파일을 안 그리는 모드에서도 **행은 기억한다** — 태스크가 딸린 파일을 열고 고치는 경로가 이 자리다.
 			this.entries.set(file.path, entry);
+			if (kinds === 'tasks') return;
+
+			// 종료가 비었고 진행중이면 오늘까지 늘린다(1.1 달력-6). 늘린 것은 실제 값이 아니라 표식이 따라간다.
+			const { end, extended } = resolveEnd({
+				rule,
+				entry,
+				start,
+				end: entryDate(entry, endProperty),
+				today,
+			});
+
 			out.push({
 				id: file.path,
 				kind: 'file',
 				start,
-				end: end && end >= start ? end : start,
+				end: end ?? start,
+				extended,
 				label: file.basename,
 				status: null,
 				index,
 			});
 		});
 
-		if (!this.showTasks()) return out;
+		if (kinds === 'files') return out;
 
 		let taskIndex = 0;
 		this.taskMap.forEach((tasks, path) => {
@@ -1290,12 +1245,14 @@ export class PlusCalendarView extends BasesView {
 				const id = `${path}#${task.line}`;
 
 				this.taskFiles.set(id, path);
-				// 태스크는 **자기 기한 칸**에 선다 — 파일이 놓인 칸이 아니다(마스터 확정 2026-08-06).
+				// 태스크는 **자기 날짜 칸**에 선다 — 파일이 놓인 칸이 아니다(마스터 확정 2026-08-06).
+				// 어느 날짜인지는 상태가 정한다(완료일·취소일·기한 — 1.1 달력-1).
 				out.push({
 					id,
 					kind: 'task',
-					start: task.due,
-					end: task.due,
+					start: task.date,
+					end: task.date,
+					extended: false,
 					label: task.text,
 					status: task.status,
 					index: taskIndex++,
@@ -1407,8 +1364,21 @@ export class PlusCalendarView extends BasesView {
 			: weekStartFor(locale);
 	}
 
+	/**
+	 * 무엇을 그릴지 — 파일만·태스크만·둘 다(1.1 달력-3).
+	 *
+	 * 저장 키는 예전 토글과 **같은 `showTasks`** 다. 켜 두고 쓰던 base 의 `true` 를 "둘 다"로 읽어,
+	 * 옵션이 3택으로 바뀌어도 화면이 그대로다. 값이 없으면 지금까지의 기본인 파일만이다.
+	 */
+	private getItemKinds(): CalendarItemKinds {
+		const raw = this.config.get(SHOW_TASKS_KEY);
+		if (raw === 'tasks') return 'tasks';
+
+		return raw === 'both' || raw === true ? 'both' : 'files';
+	}
+
 	private showTasks(): boolean {
-		return this.config.get(SHOW_TASKS_KEY) === true;
+		return this.getItemKinds() !== 'files';
 	}
 
 	private getOpenMode(): OpenMode {
@@ -1416,13 +1386,7 @@ export class PlusCalendarView extends BasesView {
 	}
 
 	private readProperty(key: string): BasesPropertyId | null {
-		try {
-			return this.config.getAsPropertyId(key);
-		} catch {
-			const raw = this.config.get(key);
-
-			return typeof raw === 'string' && raw !== '' ? (raw as BasesPropertyId) : null;
-		}
+		return readConfigProperty(this.config, key);
 	}
 
 	/**
@@ -1455,13 +1419,17 @@ export class PlusCalendarView extends BasesView {
 
 /** 이번 갱신에 슬롯마다 쓰는 값들 — 색·조작 속성·속성 줄 표시 방식. */
 interface SlotContext {
-	checkbox: BasesPropertyId | null;
-	/** 속성이 **없는 노트**에도 체크박스를 세울지(2차 11번 하위). */
+	/** 제목 앞자리에 세울 속성(1.1 달력-5). 체크박스 타입이면 글리프, 그 밖이면 작은 알약이다. */
+	lead: BasesPropertyId | null;
+	leadIsCheckbox: boolean;
+	/** 속성이 **없는 노트**에도 체크박스를 세울지(2차 11번 하위). 알약 자리에는 걸리지 않는다. */
 	checkboxWhenMissing: boolean;
 	list: BasesPropertyId | null;
 	colorProperty: BasesPropertyId | null;
 	colorOrder: string[];
-	colors: Map<string, number>;
+	colors: Map<string, BarColor>;
+	/** 값에 색이 없을 때 쓸 색(1.1 공통-2). 안 정했으면 null 이고 칩은 지금처럼 색 표식이 없다. */
+	defaultColor: BarColor | null;
 	namesShown: boolean;
 	showEmpty: boolean;
 }
@@ -1543,6 +1511,11 @@ function isCheckboxCandidate(app: App, property: BasesPropertyId): boolean {
 	return registeredPropertyType(app, property) === 'checkbox';
 }
 
+/** 제목 앞자리가 글리프인지 알약인지를 가르는 판정. 안 고른 자리(null)는 체크박스가 아니다. */
+function isCheckboxProperty(app: App, property: BasesPropertyId | null): boolean {
+	return property !== null && isCheckboxCandidate(app, property);
+}
+
 /**
  * 뷰 옵션 — 순서는 디자인 F 그대로이고, 마스터 1차 요청으로 칩 안 조작 속성 둘이 뒤에 붙었다.
  * 날짜 속성 둘이 맨 위인 이유는 이걸 정하지 않으면 화면이 비어 있기 때문이다.
@@ -1560,6 +1533,17 @@ export function calendarViewOptions(app: App, config?: BasesViewConfig): BasesAl
 			key: END_DATE_KEY,
 			displayName: t('End date'),
 			filter: (property: BasesPropertyId) => isDateCandidate(app, property),
+		},
+		/*
+		 * 진행중 막대(1.1 달력-6) — **타임라인과 같은 키**라 한 base 에서 두 뷰가 같은 항목을 같은 길이로 그린다.
+		 * 둘 다 정해야 규칙이 선다. 값 칸은 상태 값을 그대로 적는 자리라 자리표시자로 형태를 보인다.
+		 */
+		{ type: 'property', key: IN_PROGRESS_PROPERTY_KEY, displayName: t('In progress property') },
+		{
+			type: 'text',
+			key: IN_PROGRESS_VALUE_KEY,
+			displayName: t('In progress value'),
+			placeholder: t('In progress'),
 		},
 		{
 			type: 'dropdown',
@@ -1587,11 +1571,15 @@ export function calendarViewOptions(app: App, config?: BasesViewConfig): BasesAl
 		},
 		{ type: 'toggle', key: WRAP_KEY, displayName: t('Wrap item text'), default: false },
 		{
-			type: 'toggle',
+			type: 'dropdown',
 			key: SHOW_TASKS_KEY,
-			// 켜면 본문을 읽어야 하고 화면 항목이 몇 배가 될 수 있어 기본은 꺼짐이다(F).
-			displayName: t('Show tasks'),
-			default: false,
+			/*
+			 * 태스크를 켜면 본문을 읽어야 하고 화면 항목이 몇 배가 될 수 있어 기본은 파일만이다(F).
+			 * 예전 토글과 **같은 키**를 쓰고 그때의 `true` 는 "둘 다"로 읽는다 — 쓰던 base 가 안 바뀐다.
+			 */
+			displayName: t('Items shown'),
+			default: 'files',
+			options: translateChoices(CALENDAR_ITEM_CHOICES),
 		},
 		{
 			type: 'property',
@@ -1616,16 +1604,20 @@ export function calendarViewOptions(app: App, config?: BasesViewConfig): BasesAl
 		{
 			type: 'property',
 			key: CHECKBOX_KEY,
-			// 마스터 표현은 "title prefix" — 제목 앞에 서는 자리라 이름에 그대로 담았다.
-			displayName: t('Checkbox before title'),
-			filter: (property: BasesPropertyId) => isCheckboxCandidate(app, property),
+			/*
+			 * 마스터 표현은 "title prefix" — 제목 앞에 서는 자리라 이름에 그대로 담았다.
+			 * 1.1 달력-5 로 **자리를 일반화**했다: 체크박스 타입이면 지금 글리프, 그 밖의 속성이면
+			 * 오른쪽 값 알약과 같은 작은 알약이 서고 그 자리에서 값을 고른다. 그래서 타입 필터가 없다.
+			 */
+			displayName: t('Before title'),
 		},
 		{
 			type: 'toggle',
 			key: CHECKBOX_MISSING_KEY,
 			displayName: t('Checkbox on notes without it'),
 			default: false,
-			shouldHide: () => !config?.get(CHECKBOX_KEY),
+			// 체크박스일 때만 뜻이 있는 옵션이다 — 알약 자리에서는 값이 없으면 `—` 가 선다.
+			shouldHide: () => !isCheckboxProperty(app, readConfigProperty(config, CHECKBOX_KEY)),
 		},
 		{
 			type: 'property',

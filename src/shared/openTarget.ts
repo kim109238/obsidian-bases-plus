@@ -22,13 +22,13 @@ export const OPEN_ITEM_TITLE = 'Open with Bases Plus';
 interface OpenModeSpec {
 	/** 동작을 그대로 말하는 이름 — 툴팁·모달 버튼용. */
 	label: string;
-	/** 선택지 이름 — 뷰 옵션·설정 드롭다운용. 모달 버튼의 짧은 문구로도 쓴다. */
+	/** 선택지 이름 — 뷰 옵션·설정 드롭다운용. */
 	choice: string;
 	/**
 	 * 코어가 같은 동작의 메뉴 항목에 쓰는 아이콘과 같다 — 실측(1.13.4 app.js): "Open in new tab" 은
 	 * `lucide-file-plus`(오프셋 1475705·2684052·2885067), "Open in new window" 는
-	 * `lucide-picture-in-picture-2`(오프셋 2834316·3159570). 코어 메뉴는 옆에 문구가 있어 뜻이 읽히므로,
-	 * 문구 없이 아이콘만 두면 다르게 읽힌다 — 그래서 모달 버튼에는 아이콘과 문구를 함께 둔다.
+	 * `lucide-picture-in-picture-2`(오프셋 2834316·3159570). 모달 버튼은 코어 액션 묶음 안에 서므로
+	 * 아이콘만 두고 문구는 툴팁·aria 로 간다 — 그 줄의 코어 버튼(읽기 전환·더보기)과 같은 규칙이다.
 	 */
 	icon: string;
 }
@@ -131,7 +131,6 @@ function promotionActions(): NoteModalAction[] {
 		actions.push({
 			mode,
 			label: t(OPEN_MODES[mode].label),
-			shortLabel: t(OPEN_MODES[mode].choice),
 			icon: OPEN_MODES[mode].icon,
 		});
 	}

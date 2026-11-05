@@ -1,3 +1,4 @@
+import { setTooltip } from 'obsidian';
 import { t } from '../shared/i18n';
 
 /**
@@ -47,4 +48,22 @@ export function createErrorEl(parentEl: HTMLElement): HTMLElement {
 export function showViewError(el: HTMLElement): void {
 	el.show();
 	el.setText(t('Bases Plus could not render this view. Open the developer console for the reason.'));
+}
+
+/**
+ * 그룹 `+` 를 쓸 수 있는지 맞춘다 — 표·타임라인 헤딩과 칸반 열 머리가 같은 모습·같은 말로 막힌다.
+ * 못 쓰는 `+` 는 **왜 못 쓰는지**를 툴팁으로 말한다. 눌러 놓고 아무 일도 안 일어나는 것보다 처음부터 막는 편이 낫다.
+ * `role="button"` 짜리라 `disabled` 프로퍼티가 없어 `aria-disabled` 와 키보드 차례로 같은 뜻을 만든다.
+ *
+ * @param disabledReason 막는 이유(옮긴 문구). `null` 이면 쓸 수 있다.
+ */
+export function syncGroupAddEl(addEl: HTMLElement, disabledReason: string | null): void {
+	const enabled = disabledReason === null;
+
+	addEl.toggleClass('is-disabled', !enabled);
+	addEl.setAttr('aria-disabled', enabled ? 'false' : 'true');
+	addEl.setAttr('tabindex', enabled ? '0' : '-1');
+	// 툴팁 지연 — 코어 기본값은 1초이고 `0` 은 조용히 그 기본값으로 되돌아가, 공개 경로로 낼 수 있는 가장 빠른 값이 1 이다
+	// (측정과 근거는 `graphView.ts` 의 같은 상수 주석).
+	setTooltip(addEl, disabledReason ?? t('New item'), { delay: 1 });
 }

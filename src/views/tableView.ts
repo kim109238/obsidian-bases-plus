@@ -1,4 +1,4 @@
-import { BasesView, Menu, setIcon } from 'obsidian';
+import { BasesView, Menu, Notice, setIcon } from 'obsidian';
 import type {
 	BasesAllOptions,
 	BasesEntry,
@@ -9,6 +9,7 @@ import type {
 	Plugin,
 	BasesEntryGroup,
 	QueryController,
+	TFile,
 } from 'obsidian';
 import { renderValue, valueTypeOf } from '../shared/renderValue';
 import {
@@ -22,15 +23,18 @@ import type { OpenMode } from '../shared/openTarget';
 import { MIN_COLUMN_WIDTH, readColumnWidths, saveColumnWidths } from './columnWidths';
 import {
 	beginCellEdit,
+	dateCellKind,
+	focusDateInput,
 	isChipProperty,
 	isEditableProperty,
 	isEditableValueType,
 	isListProperty,
 	propertyTypeIcon,
+	readChipItems,
 	readEditableValue,
 	registeredPropertyType,
 	renderChipCell,
-	renderEmptyDatePlaceholder,
+	renderDateCell,
 	isTypingProperty,
 	resolveEditableKind,
 	toggleCheckbox,
@@ -46,6 +50,7 @@ import {
 	ROW_LIMIT_CHOICES,
 	ROW_LIMIT_KEY,
 	buildRowPlan,
+	groupMemberLists,
 	readStringList,
 	resolvePageSize,
 	resolveRowLimit,
@@ -53,10 +58,23 @@ import {
 import type { PagerState, PlanGroup, RowPlan, SourceGroup } from './rowPlan';
 import { createPager } from './pager';
 import type { PagerHandle } from './pager';
-import { createErrorEl, createNoticeEl, showViewError, syncNoticeEl } from './viewShell';
+import { createErrorEl, createNoticeEl, showViewError, syncGroupAddEl, syncNoticeEl } from './viewShell';
 import { OrderDrag } from './orderDrag';
 import type { OrderSlot } from './orderDrag';
+import type { ChipOrderSession } from './cellEditor';
 import { collectValues, openValueOrderModal, readValueOrder, saveValueOrder } from './valueOrder';
+// 그룹에 넣는 방법 판정·쓰기는 그룹 `+` 와 같은 것을 쓴다 — 뷰마다 베끼지 않는다(공통-1·공통-4).
+import {
+	NewItemFolderMove,
+	applyGroupPlacement,
+	canMoveToGroup,
+	ensureFolder,
+	groupSeedOptions,
+	homesOf,
+	placementNotice,
+	planGroupSeed,
+	seedGroupValue,
+} from '../shared/groupSeed';
 import { appLanguage, t, translateChoices } from '../shared/i18n';
 
 /** `.base` 파일의 `views[].type` 에 그대로 기록되는 값. 바꾸면 기존 `.base` 가 뷰를 못 찾는다. */
@@ -73,6 +91,8 @@ const FILE_LINK_PROPERTY: BasesPropertyId = 'file.file';
 /** 코어 `renderFileLink` 가 내는 파일 링크. 이름 열에서 이 위를 눌렀을 때만 연다 — 네이티브도 링크에만 반응한다. */
 const LINK_SELECTOR = '.internal-link, a';
 const HANDLE_SELECTOR = '.bases-plus-order-handle';
+/** 열 경계 손잡이 — 폭 조절 자리다. 열 끌기는 여기서 시작하지 않는다(표-5). */
+const RESIZER_SELECTOR = '.bases-plus-th-resizer';
 
 export interface PlusCell {
 	el: HTMLElement;
@@ -82,6 +102,18 @@ export interface PlusCell {
 	property: BasesPropertyId | null;
 	/** 마지막으로 그린 값의 타입 — 편집기를 무엇으로 띄울지 정한다. */
 	valueType: string | null;
+	/**
+	 * 표시 상태에서 이미 살아 있는 편집기(알약 입력칸·날짜 입력). 편집 모드가 없어서, 셀을 눌렀을 때
+	 * 새 편집기를 띄우는 대신 이 요소에 포커스를 준다. 편집을 끊을 때도 이 요소를 blur 한다.
+	 */
+	liveEl: HTMLElement | null;
+	/** 편집을 끝내는 통로 — 저장하고 닫는다. 편집 중이 아니면 null. */
+	stopEdit: (() => void) | null;
+	/**
+	 * 지금 편집 중인 **대상**(`<파일 경로>` 와 `<속성>` 을 이은 문자열). 요소 풀은 자리 기준이라 순서가 바뀌면 같은 칸이
+	 * 다른 파일을 맡는다 — 그때도 갱신을 건너뛰면 그 칸만 이전 파일의 값을 계속 보여 준다(타임라인-2).
+	 */
+	editKey: string | null;
 }
 
 export interface PlusRow {
@@ -125,6 +157,13 @@ export interface PlusGroupHeading {
 	countEl: HTMLElement;
 	handleEl: HTMLElement;
 	groupId: string | null;
+	/** 그 그룹에 항목을 더하는 `+`(공통-4). 타임라인은 이 요소를 자기 오른쪽 상자로 옮겨 쓴다. */
+	addEl: HTMLElement;
+	/**
+	 * 이 그룹의 **마지막 요소**(마지막 행, 잘렸으면 그룹 푸터). 그룹을 끌 때 슬롯의 아래 끝이 되어
+	 * "마지막 그룹 뒤"를 가리키는 표시자가 표 맨 아래에 선다(액션 4). 행이 없거나 접혔으면 헤딩 자신이다.
+	 */
+	endEl: HTMLElement;
 }
 
 /** 잘린 그룹의 마지막 줄 — `Show all (N)`(F9) 또는 그룹 페이저(F10)가 여기 선다. */
@@ -181,6 +220,8 @@ export class PlusTableView extends BasesView {
 	private readonly groupFooters: PlusGroupFooter[] = [];
 	/** 편집 중인 셀 — 갱신이 와도 이 셀만은 다시 그리지 않는다(타이핑 중에 입력칸이 사라지지 않게). */
 	private editing: PlusCell | null = null;
+	/** 지금 그리는 중인가 — 그리는 도중에 끝난 편집이 다시 그리기를 부르지 않게 막는다(재진입 방지). */
+	private rendering = false;
 	/** 사용자가 정한 열 폭. `.base` 의 `columnSize` 와 같은 내용이며 네이티브 표와 같은 키다. */
 	private widths: Map<BasesPropertyId, number>;
 	private resize: ColumnResize | null = null;
@@ -191,8 +232,41 @@ export class PlusTableView extends BasesView {
 	private readonly expandedGroups = new Set<string>();
 	/** 마지막으로 세운 계획. 드래그가 "같은 묶음"을 여기서 읽는다. */
 	private plan: RowPlan | null = null;
+	/**
+	 * 묶음마다 그 노트들이 사는 폴더 — 그릴 때마다 다시 센다(groupSeed `homesOf`). 그룹 대상 속성이 폴더인 수식 보드가
+	 * 옮길 폴더다. 표의 헤딩은 노트가 있는 묶음에만 서므로 기억해 둘 빈 묶음이 없다(칸반과 다르다).
+	 */
+	private groupHomes = new Map<string, string>();
 	private readonly rowDrag: OrderDrag;
 	private readonly groupDrag: OrderDrag;
+	/**
+	 * 알약 차례 바꾸기(표-3·표-8)는 **뷰가 소유한다** — 캡처를 루트가 쥐어야 갱신에서 안 풀리고,
+	 * 루트 리스너 한 벌로 이동·놓기를 받는다. 어느 칸의 알약인지는 제스처마다 이 자리에 꽂힌다.
+	 */
+	private readonly chipDrag: OrderDrag;
+	private chipOrder: ChipOrderSession | null = null;
+	/** 열 차례 바꾸기(표-5). 헤더는 가로로 늘어서므로 알약과 같은 가로 판정을 쓴다. */
+	private readonly columnDrag: OrderDrag;
+	/** 헤더 줄의 드롭 표시자 — 행 컨테이너의 것과 좌표계가 달라 따로 둔다. */
+	private readonly headerIndicatorEl: HTMLElement;
+	/**
+	 * 행을 끌어 **다른 그룹으로 옮기는** 중인가(공통-1). 순서 바꾸기와 같은 제스처에 얹혀 있고,
+	 * 포인터가 다른 그룹의 헤딩 위에 있을 때만 대상이 잡힌다 — 그때는 순서를 저장하지 않는다.
+	 */
+	private groupMove: { path: string; from: string | null; target: PlusGroupHeading } | null = null;
+	/**
+	 * 이 표의 **이름 링크**를 잡고 시작한 HTML5 드래그(공통-1). 손잡이 드래그와 대상 판정·쓰기는 같고,
+	 * 시작과 놓기가 포인터가 아니라 드래그 이벤트로 온다 — `onNameDragStart` 주석.
+	 */
+	private nameDrag: { path: string; from: string | null } | null = null;
+	/**
+	 * 새 파일을 그 그룹 폴더로 옮기기 위한 감시(공통-4·공통-5). 코어가 만든 직후에 한 번만 쓴다.
+	 * 칸반 열의 `+` 와 **같은 것**이다(groupSeed `NewItemFolderMove`).
+	 */
+	private readonly folderMove = new NewItemFolderMove(
+		this.app,
+		() => this.rootEl.ownerDocument?.defaultView
+	);
 	private footerMounted = false;
 
 	constructor(
@@ -238,15 +312,69 @@ export class PlusTableView extends BasesView {
 		this.rowDrag = new OrderDrag({
 			containerEl: this.rowsEl,
 			indicatorEl: this.dropIndicatorEl,
+			captureEl: this.rootEl,
 			slots: (path) => this.rowSlots(path),
 			commit: (paths) => this.commitRowOrder(paths),
+			// 그룹이 둘 이상이면 행이 혼자라도 끌 수 있다 — 그 제스처로 **다른 그룹에 놓기**를 한다(공통-1).
+			allowSingle: () => this.groupSlots().length > 1,
 		});
 		this.groupDrag = new OrderDrag({
 			containerEl: this.rowsEl,
 			indicatorEl: this.dropIndicatorEl,
+			captureEl: this.rootEl,
 			slots: () => this.groupSlots(),
 			commit: (ids) => this.commitGroupOrder(ids),
 		});
+
+		/*
+		 * 열 표시자는 공통 클래스(`bases-plus-drop-indicator`)를 **달지 않는다** — 머리 줄이 행 컨테이너보다
+		 * 앞에 있어, 달면 "표의 드롭 표시자"를 찾는 코드가 이것을 먼저 집는다. 모양은 CSS 에서 공유한다.
+		 */
+		this.headerIndicatorEl = this.headCellsEl.createDiv({ cls: 'bases-plus-column-drop' });
+
+		const view = this;
+		this.columnDrag = new OrderDrag({
+			containerEl: this.headCellsEl,
+			indicatorEl: this.headerIndicatorEl,
+			captureEl: this.rootEl,
+			axis: 'x',
+			slots: () => this.columnSlots(),
+			commit: (ids) => this.commitColumnOrder(ids),
+		});
+		this.chipDrag = new OrderDrag({
+			// 좌표 기준·표시자는 지금 끌고 있는 알약 칸의 것이다 — 셀마다 다르므로 그때그때 읽는다.
+			get containerEl() {
+				return view.chipOrder?.containerEl ?? view.rowsEl;
+			},
+			get indicatorEl() {
+				return view.chipOrder?.indicatorEl ?? view.dropIndicatorEl;
+			},
+			captureEl: this.rootEl,
+			axis: 'x',
+			// 슬롯 id 는 **자리 번호**다 — 목록에는 같은 값이 둘 이상 들어갈 수 있어 값으로 잡으면 뭉친다.
+			slots: () => (view.chipOrder?.pillEls ?? []).map((el, index) => ({ el, id: String(index) })),
+			commit: (order) => view.chipOrder?.commit(order.map((at) => Number(at))),
+		});
+
+		/*
+		 * **이동·놓기는 뷰 루트가 받고 캡처도 루트가 쥔다**(표-9). 손잡이에 걸면 갱신이 그 요소를 부모에
+		 * 다시 붙이는 순간 실물 DOM 이 포인터 캡처를 암묵 해제해, 그 뒤 이동·놓기가 손잡이로 오지 않는다 —
+		 * `end()` 가 안 돌아 제스처가 남고 **Esc 를 누르기 전에는 다시 끌 수 없다**(마스터 액션 4의 두 번째 증상).
+		 * 컨트롤러는 볼트·설정이 바뀔 때마다 `onDataUpdated()` 를 부르므로 그 사고가 간헐적으로 났다.
+		 * 달력이 먼저 같은 사고를 겪고 이 구조로 고쳤다(`calendarView.ts` 생성자 주석).
+		 */
+		this.registerDomEvent(this.rootEl, 'pointermove', (evt) => this.onOrderMove(evt));
+		this.registerDomEvent(this.rootEl, 'pointerup', (evt) => this.onOrderEnd(evt));
+		this.registerDomEvent(this.rootEl, 'pointercancel', () => this.cancelOrderDrags());
+		// 캡처를 잃으면(창 밖으로 나가거나 다른 창이 가져가면) 끄는 것을 끝낸다 — 갇힌 드래그를 안 만든다.
+		this.registerDomEvent(this.rootEl, 'lostpointercapture', () => this.cancelOrderDrags());
+
+		// 이름 링크를 끌어 다른 그룹에 놓기(공통-1) — 시작·대상·놓기가 드래그 이벤트로 온다(`onNameDragStart` 주석).
+		this.registerDomEvent(this.rootEl, 'dragstart', (evt) => this.onNameDragStart(evt));
+		this.registerDomEvent(this.rootEl, 'dragenter', (evt) => this.onNameDragOver(evt));
+		this.registerDomEvent(this.rootEl, 'dragover', (evt) => this.onNameDragOver(evt));
+		this.registerDomEvent(this.rootEl, 'dragleave', (evt) => this.onNameDragLeave(evt));
+		this.registerDomEvent(this.rootEl, 'drop', (evt) => this.onNameDrop(evt));
 
 		// 여기서 `this.config` 를 읽으면 안 된다 — 컨트롤러는 팩토리가 **끝난 뒤에** `view.config` 를 붙인다
 		// (1.13.4 app.js 오프셋 2500709: `this.view = a(this, ...)` 다음 줄이 `this.view.config = r`).
@@ -254,10 +382,440 @@ export class PlusTableView extends BasesView {
 		this.widths = new Map();
 	}
 
+	/** 이동·놓기·취소는 두 드래그가 루트에서 함께 받는다 — 진행 중이 아닌 쪽은 스스로 걸러 낸다. */
+	private onOrderMove(evt: PointerEvent): void {
+		this.trackGroupMove(evt);
+		this.rowDrag.move(evt);
+		/*
+		 * 다른 그룹 머리 위에서는 행 이동선을 감춘다 — 거기 놓으면 값만 바뀌고 그룹 안의 자리는 저장되지 않는다
+		 * (놓는 순간 순서 저장을 취소한다, `onOrderEnd`). 선은 순서 드래그가 그려 늘 **원래 그룹** 안에 서므로,
+		 * 남겨 두면 원래 그룹의 그 자리로 간다고 읽힌다(칸반 열과 같은 규칙). 원래 그룹으로 돌아오면 다시 선다.
+		 */
+		if (this.rowDrag.active) this.dropIndicatorEl.toggleClass('is-active', this.groupMove === null);
+		this.groupDrag.move(evt);
+		this.chipDrag.move(evt);
+		this.columnDrag.move(evt);
+	}
+
+	private onOrderEnd(evt: PointerEvent): void {
+		const move = this.takeGroupMove();
+		if (move) {
+			// 순서 저장 대신 그룹 이동이다 — 같은 제스처에서 둘 다 하면 값과 차례가 함께 흔들린다.
+			this.rowDrag.cancel();
+			void this.moveRowToGroup(move.path, move.target);
+			this.groupDrag.end(evt);
+			this.chipDrag.end(evt);
+			this.columnDrag.end(evt);
+			this.releaseChipOrder();
+			return;
+		}
+
+		this.rowDrag.end(evt);
+		this.groupDrag.end(evt);
+		this.chipDrag.end(evt);
+		this.columnDrag.end(evt);
+		this.releaseChipOrder();
+	}
+
+	private cancelOrderDrags(): void {
+		this.takeGroupMove();
+		this.rowDrag.cancel();
+		this.groupDrag.cancel();
+		this.chipDrag.cancel();
+		this.columnDrag.cancel();
+		this.releaseChipOrder();
+	}
+
+	/** 알약 드래그가 끝났으면 그 칸의 재그리기 금지를 푼다. 저장은 `commit` 이 이미 했다. */
+	private releaseChipOrder(): void {
+		if (!this.chipOrder || this.chipDrag.active) return;
+
+		const session = this.chipOrder;
+		this.chipOrder = null;
+		session.done();
+	}
+
+	/**
+	 * 끄는 도중 포인터가 어느 그룹 위에 있는지 본다(공통-1). 드롭 대상이 **헤딩이 아니라 그룹 전체**라
+	 * 순서 드래그의 슬롯 판정과는 별개다 — 그 판정은 자기 그룹 안으로 가둬 두기 때문이다(C4).
+	 */
+	private trackGroupMove(evt: PointerEvent): void {
+		if (!this.rowDrag.active) return;
+
+		const row = this.rows.find((item) => item.el.hasClass('is-being-dragged') && item.entry);
+		const path = row?.entry?.file?.path ?? null;
+		if (!row || path === null) return;
+
+		this.aimGroupMove(path, row.groupId, evt.clientY);
+	}
+
+	/**
+	 * 그 y 에서 놓을 그룹을 잡고 그 헤딩을 강조한다. 손잡이 드래그와 이름 끌기가 **같은 판정**을 쓴다 —
+	 * 자기 그룹이거나 넣을 방법이 없는 그룹이면 대상이 아니다.
+	 */
+	private aimGroupMove(path: string, from: string | null, clientY: number): PlusGroupHeading | null {
+		const target = this.headingAt(clientY);
+		const next = target && target.groupId !== from && this.canDropInto(target) ? target : null;
+
+		if (this.groupMove?.target !== next) {
+			this.groupMove?.target.el.removeClass('is-drop-target');
+			this.groupMove = next ? { path, from, target: next } : null;
+			next?.el.addClass('is-drop-target');
+		}
+
+		return next;
+	}
+
+	/**
+	 * 이름 링크를 잡고 끌기 시작했다(공통-1 "이름을 끌어 다른 그룹으로").
+	 *
+	 * **이름 칸은 포인터 드래그가 아니라 HTML5 드래그다.** 그 링크는 코어 `renderFileLink` 가 그리는데
+	 * (1.15.0 app.js 오프셋 1962376) 코어가 `dragManager.handleDrag` 로 이미 `draggable` 을 켜 둔다
+	 * (오프셋 1569763) — 잡고 움직이면 브라우저가 드래그를 시작하고 포인터 스트림은 `pointercancel` 로 끊긴다.
+	 * 그 드래그를 받는 것은 코어 Bases 가 `.bases-view` 전체에 건 드롭 처리였다(오프셋 2227683 — 뷰 전체를
+	 * `is-being-dragged-over` 로 칠하고, 놓으면 base 필터에서 유도한 값을 쓴다). 마스터가 본 "base 전체가 활성화된
+	 * 것처럼 보이고 이동이 안 된다"가 그 그림이다(실브라우저 재현: 코어 칠 true · 우리 대상 없음 · 값 그대로).
+	 *
+	 * 그래서 우리 루트에서 **먼저** 받는다. 코어 드롭 처리는 `defaultPrevented` 면 물러난다(오프셋 1570724).
+	 * 시작점이 이 표의 행 자신의 파일 링크일 때만 받는다 — 다른 칸의 링크는 다른 파일이다. 표 밖(노트 편집기
+	 * 등)에 놓아 링크를 넣는 코어 동작은 우리 루트 밖이라 그대로 산다.
+	 */
+	private onNameDragStart(evt: DragEvent): void {
+		this.endNameDrag();
+
+		const row = this.ownLinkRowOf(evt.target);
+		const path = row?.entry?.file?.path ?? null;
+		// 그룹이 하나뿐이면 옮길 곳이 없다 — 코어 드래그를 그대로 둔다.
+		if (!row || path === null || this.groupSlots().length < 2) return;
+
+		this.nameDrag = { path, from: row.groupId };
+		/*
+		 * 끝은 **시작한 노드 자신**에서 받는다. 놓자마자 다시 그리면 그 링크가 표에서 떨어져 dragend 가 루트까지
+		 * 오르지 않는다(실브라우저 실측: drop → 다시 그림 → 떨어진 노드에 dragend). 표 밖에 놓은 뒤 이 상태가 남으면
+		 * 다음에 다른 곳에서 끌어 온 파일을 이 행으로 읽는다. 코어 dragManager 도 같은 자리에 단다
+		 * (1.15.0 app.js 오프셋 1565672 `onDragStartGlobal`).
+		 */
+		evt.target?.addEventListener('dragend', () => this.endNameDrag(), { once: true });
+	}
+
+	/**
+	 * 이 표에서 시작한 이름 끌기는 **표 위에서는 우리가 받는다** — 다른 그룹 위면 놓을 수 있고(`move`),
+	 * 그 밖이면 놓을 수 없다(`none`). 이미 이 base 에 있는 행이라 코어의 "base 에 넣기"는 뜻이 없고,
+	 * 그것이 뷰 전체를 칠하면 "여기 놓으면 된다"로 읽힌다(마스터가 헷갈린 그 신호).
+	 * 전파는 끊지 않는다 — 코어 드래그 그림자가 창에 건 dragover 로 포인터를 따라온다.
+	 */
+	private onNameDragOver(evt: DragEvent): void {
+		const drag = this.nameDrag;
+		if (!drag) return;
+
+		const target = this.aimGroupMove(drag.path, drag.from, evt.clientY);
+		evt.preventDefault();
+		if (evt.dataTransfer) evt.dataTransfer.dropEffect = target ? 'move' : 'none';
+	}
+
+	/** 표 밖으로 나가면 강조를 지운다. 표 안의 자식 경계를 넘을 때도 오므로 나간 곳을 본다. */
+	private onNameDragLeave(evt: DragEvent): void {
+		if (!this.nameDrag || isWithin(evt.relatedTarget, this.rootEl)) return;
+
+		this.takeGroupMove();
+	}
+
+	private onNameDrop(evt: DragEvent): void {
+		const drag = this.nameDrag;
+		if (!drag) return;
+
+		this.aimGroupMove(drag.path, drag.from, evt.clientY);
+		const move = this.takeGroupMove();
+		this.nameDrag = null;
+		evt.preventDefault();
+		// 놓기는 여기서 끝난다 — 임베드면 편집기가 이 놓기를 글 삽입으로 받지 않게 한다.
+		evt.stopPropagation();
+
+		if (move) void this.moveRowToGroup(move.path, move.target);
+	}
+
+	private endNameDrag(): void {
+		this.nameDrag = null;
+		this.takeGroupMove();
+	}
+
+	/**
+	 * 드래그가 시작된 요소가 **그 행 자신의 파일 링크 칸** 안이면 그 행. 이름 열(`file.name`)과 파일 열(`file.file`)만
+	 * 센다 — 다른 링크 칸은 다른 파일을 가리켜 그것을 이 행으로 읽으면 엉뚱한 노트를 옮긴다.
+	 */
+	private ownLinkRowOf(target: EventTarget | null): PlusRow | null {
+		for (let el = target as HTMLElement | null; el && el !== this.rootEl; el = el.parentElement) {
+			for (const row of this.rows) {
+				const cell = row.cells.find((item) => item.el === el);
+				if (!cell) continue;
+
+				const own = cell.property === FILE_NAME_PROPERTY || cell.property === FILE_LINK_PROPERTY;
+
+				return own && row.entry ? row : null;
+			}
+		}
+
+		return null;
+	}
+
+	/** 지금 잡혀 있는 그룹 이동을 꺼내고 표시를 지운다. */
+	private takeGroupMove(): { path: string; from: string | null; target: PlusGroupHeading } | null {
+		const move = this.groupMove;
+		if (!move) return null;
+
+		move.target.el.removeClass('is-drop-target');
+		this.groupMove = null;
+
+		return move;
+	}
+
+	/** 그 y 를 품는 그룹의 헤딩. 헤딩부터 그 그룹의 마지막 행까지가 한 덩어리다. */
+	private headingAt(clientY: number): PlusGroupHeading | null {
+		for (const heading of this.headings) {
+			// 풀에 남아 감춘 헤딩은 `groupId` 가 비어 있다 — `.hidden` 은 실물에서 늘 거짓이라 보지 않는다.
+			if (heading.groupId === null) continue;
+
+			const top = boxOf(heading.el)?.top;
+			const bottom = boxOf(heading.endEl)?.bottom;
+			if (typeof top !== 'number' || typeof bottom !== 'number') continue;
+
+			if (clientY >= top && clientY <= bottom) return heading;
+		}
+
+		return null;
+	}
+
+	/**
+	 * 이 그룹에 놓을 수 있는가 — 넣을 방법이 없으면(수식 그룹에 옵션을 안 정했을 때) 대상으로 잡지 않는다
+	 * (눌러 놓고 아무 일도 안 일어나는 것보다 처음부터 막는다).
+	 */
+	private canDropInto(heading: PlusGroupHeading): boolean {
+		const property = this.getGroupProperty();
+
+		return canMoveToGroup(planGroupSeed(this.config, property, heading.groupId, this.homeOf(heading.groupId)), heading.groupId);
+	}
+
+	/**
+	 * 항목을 그 그룹으로 옮긴다 — 속성 그룹이면 값을 쓰고, 대상이 폴더면 파일을 옮긴다.
+	 * 확인 창은 없고 **간 자리를 안내로 알린다**(이 플러그인에는 확인 버튼이 없다).
+	 */
+	private async moveRowToGroup(path: string, heading: PlusGroupHeading): Promise<void> {
+		const entry = (this.data?.data ?? []).find((item) => item.file?.path === path);
+		const groupId = heading.groupId;
+		if (!entry || groupId === null) return;
+
+		const plan = planGroupSeed(this.config, this.getGroupProperty(), groupId, this.homeOf(groupId));
+		if (!canMoveToGroup(plan, groupId)) return;
+
+		try {
+			const placed = await applyGroupPlacement(this.app, entry.file, plan, groupId, this.groupKeyOf(groupId));
+			// 값이 빈 묶음은 이름 대신 화면의 그 묶음 이름(없음)으로 알린다. 아무것도 안 바뀌었으면 안내하지 않는다.
+			const notice = placementNotice(placed, groupId || noValueLabel());
+			if (notice !== null) new Notice(notice);
+		} catch (error) {
+			console.error('Bases Plus: moving the item into that group failed.', error);
+		}
+
+		this.onDataUpdated();
+	}
+
+	/**
+	 * 그 그룹의 실제 키 값. 목록으로 묶은 그룹(태그 둘 이상 등)은 그룹 id 가 항목을 이은 글자라, 심을 항목은
+	 * 이 값에서 하나씩 꺼낸다(`groupValueItems`). 헤딩은 계획에 있는 그룹에만 서므로 계획에서 찾으면 된다.
+	 */
+	private groupKeyOf(groupId: string | null): unknown {
+		if (groupId === null) return null;
+
+		return this.plan?.groups.find((group) => group.id === groupId)?.key ?? null;
+	}
+
+	/** 그 묶음 노트들이 사는 폴더(`groupHomes`). 그룹이 없거나 모르면 `null` 이다. */
+	private homeOf(groupId: string | null): string | null {
+		return groupId === null ? null : this.groupHomes.get(groupId) ?? null;
+	}
+
+	/**
+	 * 그릴 때마다 그룹마다 `+` 를 쓸 수 있는지 다시 본다 — 요소는 풀에서 재사용되므로 만들 때 정한 상태가
+	 * 그대로 남으면 안 된다(성2 의 요소 재사용 규칙과 같은 이유).
+	 */
+	protected syncGroupAdd(): void {
+		const property = this.getGroupProperty();
+
+		for (const heading of this.headings) {
+			const plan = planGroupSeed(this.config, property, heading.groupId, this.homeOf(heading.groupId));
+			this.setGroupAddEnabled(heading.addEl, plan.canPlace);
+		}
+	}
+
+	/**
+	 * 못 쓰는 `+` 는 **왜 못 쓰는지**를 툴팁으로 말한다(모습·말은 칸반 열 머리와 같은 `syncGroupAddEl`). 표의 헤딩은
+	 * 노트가 있는 묶음에만 서므로 막히는 이유는 하나 — 수식 그룹에 그룹 대상 속성을 안 정한 것이다.
+	 */
+	private setGroupAddEnabled(addEl: HTMLElement, enabled: boolean): void {
+		syncGroupAddEl(addEl, enabled ? null : t('Set a group target property to add items to this group.'));
+	}
+
+	/**
+	 * 그 그룹에 항목을 하나 만든다(공통-4). 파일 만들기는 코어에 맡긴다 — `createFileForView` 가 base 의
+	 * 필터에서 폴더·프론트매터를 유도하고 새 파일 위에 편집 창까지 띄운다(app.js 오프셋 2450455).
+	 * 우리가 더하는 것은 **그룹에 맞추는 일**뿐이다: 값 심기와, 폴더 그룹이면 만든 뒤 옮기기.
+	 */
+	protected async addItem(groupId: string | null): Promise<void> {
+		const plan = planGroupSeed(this.config, this.getGroupProperty(), groupId, this.homeOf(groupId));
+		// 넣을 방법이 없으면 만들지 않는다 — 그 자리의 `+` 는 이미 비활성이다.
+		if (!plan.canPlace) return;
+
+		if (plan.folder !== null) this.folderMove.arm(plan.folder);
+
+		try {
+			await this.createFileForView(undefined, (frontmatter: Record<string, unknown>) =>
+				seedGroupValue(this.app, frontmatter, plan, groupId, this.groupKeyOf(groupId))
+			);
+		} catch (error) {
+			console.error('Bases Plus: creating the item failed.', error);
+			this.folderMove.disarm();
+		}
+	}
+
+	/**
+	 * 무엇을 만들지 고른다(공통-6). 마크다운은 지금까지의 코어 경로 그대로이고, **캔버스만** 우리 경로다 —
+	 * `createFileForView` 는 언제나 마크다운을 만든다(app.js 오프셋 2450455).
+	 */
+	private openAddMenu(evt: MouseEvent, heading: PlusGroupHeading): void {
+		const plan = planGroupSeed(this.config, this.getGroupProperty(), heading.groupId, this.homeOf(heading.groupId));
+		if (!plan.canPlace) return;
+
+		const menu = new Menu();
+		menu.addItem((item) =>
+			item
+				.setSection('action')
+				.setTitle(t('New note'))
+				.setIcon('lucide-file-text')
+				.onClick(() => void this.addItem(heading.groupId))
+		);
+		/*
+		 * 캔버스는 **언제나 고를 수 있다**(공통-6 · 마스터 확인 "캔버스를 누르면 동작하지 않는다. 기본 base 의
+		 * '+ 추가' 처럼"). 전에는 속성으로만 그룹을 맞추는 자리에서 흐리게 막았는데, 안내 문구로 바뀐 항목을
+		 * 눌러도 아무 일이 없어 고장으로 보였다. 코어 '+ 추가' 는 그룹을 모른 채 언제나 만들고 연다 —
+		 * 캔버스도 그렇게 만들고, 그룹에 못 넣는 자리면 그 사실을 안내로 알린다(`addCanvasItem`).
+		 */
+		menu.addItem((item) =>
+			item
+				.setSection('action')
+				.setTitle(t('New canvas'))
+				// 코어가 캔버스에 쓰는 아이콘 그대로다(app.js 오프셋 3338700 `icon = "lucide-layout-dashboard"`).
+				.setIcon('lucide-layout-dashboard')
+				.onClick(() => void this.addCanvasItem(heading.groupId))
+		);
+		menu.showAtMouseEvent(evt);
+	}
+
+	/**
+	 * 캔버스를 만든다(공통-6). 공개 API 만 쓴다 — 코어의 `fileManager.createNewFile` 은 d.ts 에 없다.
+	 *
+	 * **초기 내용은 빈 문자열이다.** 코어도 새 캔버스에 데이터를 안 넘기고(1.13.7 app.js 오프셋 3338514
+	 * `createNewCanvasFile` → `createNewFile(folder, name, "canvas", data)` 의 `data` 가 늘 undefined),
+	 * 캔버스 뷰가 빈 내용을 그대로 받는다(오프셋 3341210 `setViewData`: 내용이 없으면 JSON 파싱 대신
+	 * 빈 캔버스 안내를 띄운다). `{"nodes":[],"edges":[]}` 로 채우면 코어가 안 만드는 모양을 우리가 짓는 것이다.
+	 *
+	 * 잃는 것 두 가지를 결과 문서에 적었다 — base 필터에서 폴더·값을 유도해 주는 코어 로직과,
+	 * 새 파일 위에 편집 창을 띄워 주는 동작이다. 둘 다 `createFileForView` 안쪽이라 우리가 못 부른다.
+	 *
+	 * **새 탭으로 연다** — 캔버스는 새 파일 위 편집 창 대신 탭으로 연다. 코어 '+ 추가' 가 편집 창을
+	 * 못 띄우는 자리(폰)에서 하는 열기 그대로다 — `getLeaf("tab").openFile(p, {active: true, eState: {rename:
+	 * "all"}})`(1.15.0 app.js 오프셋 2209739). 전에는 `getLeaf()` 라 **지금 탭**이 캔버스로 바뀌어 base 가 사라졌다.
+	 */
+	private async addCanvasItem(groupId: string | null): Promise<void> {
+		const plan = planGroupSeed(this.config, this.getGroupProperty(), groupId, this.homeOf(groupId));
+		if (!plan.canPlace) return;
+
+		try {
+			// 폴더 그룹 최상위 묶음의 `/` 는 계획이 이미 빈 문자열로 맞춰 준다(groupSeed `normalizeFolder`).
+			const folder = plan.folder ?? this.newFileFolder();
+			await ensureFolder(this.app, folder);
+
+			const file = await this.app.vault.create(await this.freeCanvasPath(folder), '');
+			await this.app.workspace.getLeaf('tab').openFile(file, { active: true, eState: { rename: 'all' } });
+
+			/*
+			 * 그룹을 속성 값으로만 맞추는 자리면 캔버스는 그 그룹에 들어갈 수 없다 — JSON 파일이라 프론트매터가
+			 * 없다. 만든 자리와 그 사실을 알린다(확인 창 대신 안내). 폴더로 맞추는 자리는 이미 그 그룹이다.
+			 */
+			if (plan.folder === null && groupId !== null && groupId !== '' && (plan.tags || plan.property !== null)) {
+				// 볼트 최상위를 부르는 말은 그룹 `+` 안내와 같다(groupSeed `NewItemFolderMove`).
+				const where = folder === '' ? t('the vault folder') : folder;
+
+				new Notice(
+					t('Created {{name}} in {{folder}}. Canvas files cannot carry properties, so it is not in this group.', {
+						name: file.name,
+						folder: where,
+					})
+				);
+			}
+		} catch (error) {
+			console.error('Bases Plus: creating the canvas failed.', error);
+		}
+	}
+
+	/**
+	 * 새 캔버스를 둘 폴더 — 그룹이 자리를 정하지 않을 때 쓴다. 빈 문자열이 볼트 최상위다.
+	 *
+	 * **볼트 최상위 폴더의 경로는 `/` 다**(1.15.0 app.js 오프셋 1278616 `isRoot(){return this.path==="/"}`).
+	 * 전에는 그 `/` 를 그대로 써서 폴더 만들기가 빈 이름으로 `createFolder` 를 불렀고, 코어가 "Folder already
+	 * exists." 로 던져 **캔버스가 안 만들어졌다** — 새 파일 위치가 기본값(최상위)인 볼트에서 그룹이 폴더를 정하지
+	 * 않는 자리(그룹 없음·"없음" 묶음)가 전부 그랬다(공통-6 "캔버스를 누르면 동작하지 않는다"). 하네스는
+	 * 이 표면이 없어 오류를 삼키고 빈 문자열로 떨어져 통과했다.
+	 *
+	 * 두 번째 인자(새 파일 경로)의 확장자로 코어가 **캔버스 자리 규칙**을 고른다 — 캔버스 플러그인이 `canvas` 에
+	 * 자기 "새 캔버스 위치" 설정을 등록해 둔다(오프셋 2973400 `registerFileParentCreator(rl, …)`). 코어의 새 캔버스
+	 * 명령이 쓰는 자리와 같다. 인자는 d.ts 공개(`getNewFileParent(sourcePath, newFilePath?)`)다.
+	 */
+	private newFileFolder(): string {
+		try {
+			const parent = this.app.fileManager.getNewFileParent(
+				this.app.workspace.getActiveFile()?.path ?? '',
+				'Untitled.canvas'
+			);
+
+			return !parent || parent.isRoot() ? '' : parent.path;
+		} catch (error) {
+			console.error('Bases Plus: could not read the new file location.', error);
+			return '';
+		}
+	}
+
+	/** 비어 있는 캔버스 경로. 코어처럼 `Untitled` 로 시작해 숫자를 붙여 나간다(파일명이라 번역하지 않는다). */
+	private async freeCanvasPath(folder: string): Promise<string> {
+		const at = (name: string): string => (folder === '' ? `${name}.canvas` : `${folder}/${name}.canvas`);
+
+		if (!this.app.vault.getAbstractFileByPath(at('Untitled'))) return at('Untitled');
+
+		for (let i = 1; i < 1000; i++) {
+			if (!this.app.vault.getAbstractFileByPath(at(`Untitled ${i}`))) return at(`Untitled ${i}`);
+		}
+
+		return at(`Untitled ${Date.now()}`);
+	}
+
+	/** 알약을 누른 순간 — 그 칸을 이번 제스처의 대상으로 꽂고 드래그를 시작한다. */
+	private beginChipOrder(evt: PointerEvent, session: ChipOrderSession): void {
+		if (this.chipDrag.active) return;
+
+		this.chipOrder = session;
+		this.chipDrag.start(String(session.from), session.pillEls[session.from], evt);
+		// 슬롯이 하나뿐이면 드래그가 시작되지 않는다 — 대상만 꽂아 둔 채로 남기지 않는다.
+		if (!this.chipDrag.active) this.releaseChipOrder();
+	}
+
 	onunload(): void {
 		// 리스너는 registerDomEvent 로 걸어 뒀으므로 Component 가 알아서 푼다(관2·성5).
 		this.rowDrag.cancel();
 		this.groupDrag.cancel();
+		this.chipDrag.cancel();
+		this.columnDrag.cancel();
+		this.endNameDrag();
+		// 새 파일을 기다리던 감시가 남으면 뷰가 사라진 뒤에도 볼트 이벤트를 잡는다(관2).
+		this.folderMove.disarm();
 		this.rootEl.remove();
 		this.rows.length = 0;
 		this.headerCells.length = 0;
@@ -280,6 +838,15 @@ export class PlusTableView extends BasesView {
 	}
 
 	private render(): void {
+		this.rendering = true;
+		try {
+			this.renderOnce();
+		} finally {
+			this.rendering = false;
+		}
+	}
+
+	private renderOnce(): void {
 		const properties = this.getColumns();
 
 		// 저장된 폭은 그릴 때마다 다시 읽는다 — 다른 창에서 같은 base 를 고쳤을 수 있다. 끄는 중에는 손대지 않는다.
@@ -287,6 +854,7 @@ export class PlusTableView extends BasesView {
 
 		const plan = this.buildPlan();
 		this.plan = plan;
+		this.groupHomes = homesOf(groupMemberLists(this.sourceGroups(), plan.order));
 		this.page = plan.page;
 
 		// 순서 모드는 표 전체를 같은 값만큼 민다 — 변수 하나로 잡아 축이 갈라지지 않게 한다(A3).
@@ -297,6 +865,15 @@ export class PlusTableView extends BasesView {
 		this.syncNotice(plan.notice);
 		this.syncHeader(properties);
 		this.syncGroups(plan, properties);
+		/*
+		 * 끄는 도중에 다시 그렸으면 슬롯을 다시 잡는다 — 요소 풀은 자리 기준이라 방금 그린 뒤에는
+		 * 같은 요소가 다른 항목을 맡고 있을 수 있다. 캡처는 루트가 쥐고 있어 제스처 자체는 살아 있다.
+		 */
+		this.rowDrag.refresh();
+		this.groupDrag.refresh();
+		this.columnDrag.refresh();
+		// 헤딩은 이 시점에 그룹 값을 갖는다 — `+` 를 쓸 수 있는지는 그 값으로만 정해진다.
+		this.syncGroupAdd();
 		// 폭을 안 정한 열은 내용에 맞춘다 — 행을 다 붙인 뒤라야 잰 값이 맞다. 끄는 중에는 건드리지 않는다.
 		if (!this.resize) this.applyAutoWidths(properties);
 		this.syncFooter(plan.pager);
@@ -472,13 +1049,18 @@ export class PlusTableView extends BasesView {
 		let footerIndex = 0;
 
 		for (const group of plan.groups) {
+			// 이 그룹이 실제로 차지한 마지막 요소 — 그룹 드래그의 슬롯 아래 끝이다(액션 4).
+			let heading: PlusGroupHeading | null = null;
+
 			if (group.id !== null) {
-				const heading = this.getHeading(headingIndex);
+				heading = this.getHeading(headingIndex);
 				// `:first-child` 로 대신하면 안 된다 — 풀에서 남아 감춰진 헤딩·행이 앞쪽에 있을 수 있다.
 				heading.el.toggleClass('is-first-group', headingIndex === 0);
 				headingIndex++;
 				this.renderGroupHeading(heading, group);
 				this.rowsEl.appendChild(heading.el);
+				// 접힌 그룹은 행이 감춰져 있어 헤딩 자신이 끝이다.
+				heading.endEl = heading.el;
 			}
 
 			for (const entry of group.entries) {
@@ -491,12 +1073,20 @@ export class PlusTableView extends BasesView {
 				this.syncCells(row, entry, properties, propertyTypes);
 				this.rowsEl.appendChild(row.el);
 				this.afterRowAppended(row);
+				/*
+				 * 그룹의 끝은 **그 시점에 붙어 있는 마지막 행**이다. 하위 클래스가 이 행 뒤에 행을 더
+				 * 붙일 수 있어서다 — 타임라인이 연관 행을 그렇게 끼운다(`afterRowAppended`). 부모 행으로
+				 * 잡으면 그 아래 연관 행이 그룹 밖으로 남아, 거기 놓았을 때 그룹 이동이 안 되고
+				 * "마지막 그룹 뒤" 표시자도 연관 행 위에 선다.
+				 */
+				if (heading && !group.collapsed) heading.endEl = lastRowOf(this.rowsEl) ?? row.el;
 			}
 
 			if (group.truncated || group.pager) {
 				const footer = this.getGroupFooter(footerIndex++);
 				this.renderGroupFooter(footer, group);
 				this.rowsEl.appendChild(footer.el);
+				if (heading && !group.collapsed) heading.endEl = footer.el;
 			}
 		}
 
@@ -632,8 +1222,17 @@ export class PlusTableView extends BasesView {
 			const cell = row.cells[i];
 			const property = properties[i] ?? null;
 
-			// 편집 중인 칸은 건드리지 않는다 — 타이핑 도중 갱신이 오면 입력칸이 사라진다.
-			if (this.editing === cell) continue;
+			/*
+			 * 편집 중인 칸은 건드리지 않는다 — 타이핑 도중 갱신이 오면 입력칸이 사라진다.
+			 * 다만 **그 칸이 맡은 대상이 그대로일 때만** 이다(타임라인-2). 행 요소는 자리 기준 풀이라
+			 * 순서가 바뀌면 같은 요소가 다른 파일을 맡는데, 그때까지 건너뛰면 그 칸만 이전 파일의 알약을
+			 * 계속 보여 준다 — 값이 다른 행으로 옮겨간 것처럼 보이던 결함이다.
+			 */
+			if (this.editing === cell) {
+				if (cell.editKey === editKeyOf(entry, property)) continue;
+
+				this.endEdit(cell);
+			}
 
 			cell.property = property;
 
@@ -661,32 +1260,98 @@ export class PlusTableView extends BasesView {
 		// file.file 의 renderTo 가 네이티브 파일 링크(hover 미리보기·우클릭 메뉴 포함)를 공개 API 만으로 낸다.
 		const source = property === FILE_NAME_PROPERTY ? FILE_LINK_PROPERTY : property;
 
-		// 목록·태그는 값이 있든 없든 **표시 상태부터** 알약이다 — 편집 모드가 따로 없다(7차 1번).
-		if (source === property && isChipProperty(this.app, property, valueTypeOf(entry, property))) {
-			renderChipCell({
-				app: this.app,
-				file: entry.file,
-				property,
-				entry,
-				el: cell.valueEl,
-				current: readEditableValue(entry, property),
-				// 입력칸에 포커스가 있는 동안에는 이 칸을 다시 그리지 않는다 — 치던 글자가 사라지지 않게.
-				onFocusChange: (focused) => {
-					if (focused) this.editing = cell;
-					else if (this.editing === cell) this.editing = null;
-				},
-			});
+		cell.liveEl = null;
 
-			return 'list';
+		if (source === property) {
+			const valueType = valueTypeOf(entry, property);
+
+			// 목록·태그는 값이 있든 없든 **표시 상태부터** 알약이다 — 편집 모드가 따로 없다(7차 1번).
+			if (isChipProperty(this.app, property, valueType)) {
+				// 알약 칸의 입력칸도 살아 있는 편집기다 — 대상이 바뀌어 편집을 끊을 때 이 요소를 blur 한다.
+				cell.liveEl = renderChipCell({
+					app: this.app,
+					file: entry.file,
+					property,
+					entry,
+					el: cell.valueEl,
+					current: readEditableValue(entry, property),
+					// 입력칸에 포커스가 있는 동안에는 이 칸을 다시 그리지 않는다 — 치던 글자가 사라지지 않게.
+					onFocusChange: (focused) => this.setEditing(cell, focused, entry, property),
+					beginOrder: (evt, session) => this.beginChipOrder(evt, session),
+					// 후보는 이 base 안에서 그 속성이 쓴 값이다(표-2 · 공개 경로). 알약과 같은 **원문**에서 모은다 —
+					// 값 객체로 모으면 태그 후보에 `#` 이 붙고, 고르면 그 글자가 그대로 저장된다(발견 1).
+					suggestValues: () =>
+						collectValues(this.data?.data ?? [], property, [], (item) => readChipItems(this.app, item, property)),
+				});
+
+				return 'list';
+			}
+
+			// 날짜도 표시 상태부터 살아 있는 입력이다(표-1) — 잠긴 입력의 반투명(코어 opacity 0.5)이 없어지고
+			// 네이티브 표처럼 그 자리에서 바로 고친다. 형식이 안 맞는 값은 아래 값 렌더로 떨어진다.
+			const current = readEditableValue(entry, property);
+			const kind = dateCellKind(this.app, property, valueType, current);
+
+			if (kind !== null) {
+				cell.liveEl = renderDateCell({
+					app: this.app,
+					file: entry.file,
+					property,
+					kind,
+					el: cell.valueEl,
+					current,
+					onFocusChange: (focused) => this.setEditing(cell, focused, entry, property),
+				});
+
+				if (cell.liveEl) return valueType;
+				cell.valueEl.empty();
+			}
 		}
 
 		const type = renderValue(this.app, entry, source, cell.valueEl);
 
 		if (type === null && source === FILE_LINK_PROPERTY) cell.valueEl.setText(entry.file.basename);
-		// 빈 날짜 칸은 값이 없어 아무것도 안 그려진다 — 네이티브처럼 흐린 플레이스홀더를 세운다(8차 2번).
-		else if (source === property) renderEmptyDatePlaceholder(this.app, property, type, cell.valueEl);
 
 		return type;
+	}
+
+	/**
+	 * 표시 상태에서 살아 있는 편집기(알약·날짜)가 포커스를 얻고 잃을 때. 포커스가 있는 동안에는 그 칸을
+	 * 다시 그리지 않는다 — 치던 글자·열어 둔 달력이 사라지지 않게 한다.
+	 */
+	private setEditing(cell: PlusCell, focused: boolean, entry: BasesEntry, property: BasesPropertyId): void {
+		if (focused) {
+			this.editing = cell;
+			this.markEditing(cell, entry, property, () => cell.liveEl?.blur());
+			return;
+		}
+
+		if (this.editing !== cell) return;
+
+		this.editing = null;
+		cell.stopEdit = null;
+		cell.editKey = null;
+	}
+
+	/** 편집이 시작될 때 그 칸에 대상과 끝내는 통로를 들려 둔다. */
+	private markEditing(cell: PlusCell, entry: BasesEntry, property: BasesPropertyId, stop: () => void): void {
+		cell.stopEdit = stop;
+		cell.editKey = editKeyOf(entry, property);
+	}
+
+	/**
+	 * 편집을 끝낸다 — 저장하고 닫는다. **다시 그리는 도중에** 불리므로 여기서 또 그리지 않는다
+	 * (닫힌 뒤 이어지는 그 렌더가 이 칸을 새 대상으로 그린다).
+	 */
+	private endEdit(cell: PlusCell): void {
+		const stop = cell.stopEdit;
+
+		cell.stopEdit = null;
+		cell.editKey = null;
+		if (stop) stop();
+
+		if (this.editing === cell) this.editing = null;
+		cell.el.removeClass('is-editing');
 	}
 
 	private createHeaderCell(): PlusHeaderCell {
@@ -707,6 +1372,16 @@ export class PlusTableView extends BasesView {
 			// 경계 더블클릭 = 그 열 폭 되돌리기. 네이티브도 같은 자리에 같은 동작을 건다
 		// (1.13.4 app.js 오프셋 3112287 `onTableHeaderResizerDblclick` → `resetColumnSize`).
 		this.registerDomEvent(resizerEl, 'dblclick', (evt) => this.onResizerDoubleClick(header, evt));
+		/*
+		 * 헤더를 끌면 열 차례가 바뀐다(표-5). **경계 손잡이는 폭 조절이라 뺀다** — 같은 자리에서 두 제스처가
+		 * 겹치면 폭을 줄이려다 열이 옮겨진다. 이동·놓기는 다른 드래그와 같이 루트가 받는다.
+		 */
+		this.registerDomEvent(el, 'pointerdown', (evt) => {
+			if (isInside(evt.target, RESIZER_SELECTOR)) return;
+
+			const property = el.getAttr('data-property');
+			if (property) this.columnDrag.start(property, labelEl, evt);
+		});
 		// 목록 타입 열에만 메뉴가 뜬다. 다른 열은 항목이 없어 메뉴 자체를 만들지 않는다(F2).
 		this.registerDomEvent(el, 'contextmenu', (evt) => this.onHeaderContextMenu(header, evt));
 
@@ -753,6 +1428,14 @@ export class PlusTableView extends BasesView {
 		// 코어가 파일탐색기·검색결과·속성 헤딩·접은 문단에 전부 쓰는 그 하나다.
 		setIcon(toggleEl, 'right-triangle');
 
+		/*
+		 * 그 그룹에 항목을 더하는 `+`(공통-4). 타임라인에 있던 것을 여기로 **올렸다** — 표·타임라인이
+		 * 같은 헤딩을 쓰므로 한 곳에만 있으면 된다. 타임라인은 이 요소를 자기 오른쪽 상자로 옮겨 붙인다.
+		 */
+		const addEl = el.createDiv({ cls: 'bases-plus-group-add clickable-icon' });
+		setIcon(addEl, 'lucide-plus');
+		addEl.setAttr('role', 'button');
+
 		const heading: PlusGroupHeading = {
 			el,
 			toggleEl,
@@ -762,6 +1445,9 @@ export class PlusTableView extends BasesView {
 			// 손잡이는 행과 같은 순서로 **맨 뒤에** 만든다(C2 함정).
 			handleEl: this.createOrderHandle(el, 'Reorder group'),
 			groupId: null,
+			addEl,
+			// 행을 붙이면서 갱신된다. 그전까지는 헤딩 자신이 그룹의 끝이다.
+			endEl: el,
 		};
 
 		el.setAttr('role', 'button');
@@ -785,6 +1471,13 @@ export class PlusTableView extends BasesView {
 			() => heading.groupId,
 			(id) => focusHandle(this.headings.find((item) => item.groupId === id)?.handleEl)
 		);
+		this.setGroupAddEnabled(addEl, true);
+		this.registerDomEvent(addEl, 'click', (evt) => {
+			evt.preventDefault();
+			// 헤딩 클릭은 접기라 여기서 끊는다.
+			evt.stopPropagation();
+			this.openAddMenu(evt, heading);
+		});
 
 		return heading;
 	}
@@ -842,13 +1535,11 @@ export class PlusTableView extends BasesView {
 		idOf: () => string | null,
 		refocus: (id: string) => void
 	): void {
+		// 시작만 손잡이가 받는다 — 이동·놓기·취소는 루트가 받는다(생성자 주석 · 표-9).
 		this.registerDomEvent(el, 'pointerdown', (evt) => {
 			const id = idOf();
 			if (id !== null) drag.start(id, el, evt);
 		});
-		this.registerDomEvent(el, 'pointermove', (evt) => drag.move(evt));
-		this.registerDomEvent(el, 'pointerup', (evt) => drag.end(evt));
-		this.registerDomEvent(el, 'pointercancel', () => drag.cancel());
 		// 손잡이에 포커스를 두고 화살표 키로도 옮긴다. 포커스는 손잡이에 남는다(C3).
 		this.registerDomEvent(el, 'keydown', (evt) => {
 			const delta = evt.key === 'ArrowUp' ? -1 : evt.key === 'ArrowDown' ? 1 : 0;
@@ -872,10 +1563,48 @@ export class PlusTableView extends BasesView {
 			.map((row) => ({ el: row.el, id: row.entry?.file?.path ?? '' }));
 	}
 
+	/**
+	 * 지금 보이는 열 헤더들 — 감춰 둔 풀 요소는 뺀다. id 는 속성 id 라 `setOrder` 에 그대로 나간다.
+	 *
+	 * 보이는지는 `.hidden` 이 아니라 **열 목록**이 정한다(`syncHeader` 가 앞에서부터 그 수만큼 보인다). 실물 `hide()` 는
+	 * `display` 만 바꿔 `.hidden` 이 늘 거짓이고(1.15.0 enhance.js), 풀에 남은 헤더는 옛 `data-property` 를 그대로 든다 —
+	 * 그것을 세면 열을 숨긴 뒤 다른 열을 끌 때 **숨긴 열이 차례에 다시 섞여 되살아난다**(실브라우저 실측).
+	 */
+	private columnSlots(): OrderSlot[] {
+		return this.headerCells
+			.slice(0, this.getColumns().length)
+			.map((header) => ({ el: header.el, id: header.el.getAttr('data-property') ?? '' }))
+			.filter((slot) => slot.id !== '');
+	}
+
+	/**
+	 * 열 차례를 저장한다(표-5). **비공개 1지점** — `BasesViewConfig.setOrder` 는 런타임에 있지만 d.ts 에
+	 * 없다(1.13.7 app.js 오프셋 2313331 `setOrder=function(e){this.order=e,this.query.save()}`).
+	 * 쓰도록 허용받은 자리이고, 능력 확인으로 감싸 없어지면 그 기능만 조용히 꺼진다.
+	 *
+	 * `config.set('order', ids)` 로는 안 된다 — `set` 은 `data.order` 에 넣고 `getOrder()` 는 `this.order`
+	 * 를 읽어 자리가 다르다. 그리고 `order` 는 **뷰 공용**이라 같은 base 의 다른 뷰(네이티브 표 포함)에도
+	 * 반영된다 — 네이티브 속성 메뉴가 고치는 값과 같은 자리라 그것이 옳은 동작이다.
+	 */
+	private commitColumnOrder(ids: string[]): void {
+		const config = this.config as unknown as { setOrder?: (ids: string[]) => void };
+		if (typeof config?.setOrder !== 'function') return;
+
+		try {
+			config.setOrder(ids);
+		} catch (error) {
+			console.error('Bases Plus: could not save the column order.', error);
+			return;
+		}
+
+		this.onDataUpdated();
+	}
+
 	private groupSlots(): OrderSlot[] {
 		return this.headings
 			.filter((heading) => heading.groupId !== null)
-			.map((heading) => ({ el: heading.el, id: heading.groupId ?? '' }));
+			// 그룹은 헤딩부터 그 그룹의 마지막 행까지가 한 덩어리다 — 그래야 표시자가 행들 사이에서도 맞는다.
+			.map((heading) => ({ el: heading.el, id: heading.groupId ?? '', endEl: heading.endEl }));
 	}
 
 	/**
@@ -953,6 +1682,29 @@ export class PlusTableView extends BasesView {
 	}
 
 	/**
+	 * 이름 링크 클릭을 **이 뷰의 열기 방식**으로 연다. 이름 칸과 타임라인 연관 행 이름이 이 한 규칙을 쓴다
+	 * (마스터 확인 — 연관 행 이름만 옵션의 모달이 아니라 코어 방식으로 열렸다).
+	 *
+	 * - 수식어·보조 버튼 클릭은 코어 링크 동작(Cmd 클릭 = 새 탭 등)에 그대로 넘긴다
+	 * - 링크 밖(칸 여백) 클릭은 가로채지 않는다
+	 * - **캡처 단계에서 불려야 한다** — 코어가 링크에 직접 건 리스너(`renderFileLink`)는 `defaultPrevented` 를
+	 *   보지 않고 현재 탭에 연다. 여기서 전파를 끊어야 한 번 클릭에 두 번 열리지 않는다. hover 미리보기·우클릭
+	 *   메뉴는 다른 이벤트라 코어 것이 그대로 남는다
+	 * - 열기 방식은 클릭 시점에 다시 읽는다 — 뷰 옵션을 바꾸면 다음 클릭부터 바로 반영된다
+	 *
+	 * @returns 가로채 열었으면 true.
+	 */
+	protected openFromNameLink(file: TFile, evt: MouseEvent): boolean {
+		if (evt.button !== 0 || evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) return false;
+		if (!isInsideLink(evt.target)) return false;
+
+		evt.preventDefault();
+		evt.stopPropagation();
+		void openTarget(this.app, file, this.getOpenMode());
+		return true;
+	}
+
+	/**
 	 * 셀 클릭 갈래는 셋이다 — 이름 열의 파일 링크는 열기(네이티브와 같은 진입점), 프론트매터 열은 바로 편집,
 	 * 그 밖(파일·수식 열, 다른 열의 링크)은 건드리지 않는다.
 	 */
@@ -962,12 +1714,7 @@ export class PlusTableView extends BasesView {
 		if (evt.button !== 0 || evt.metaKey || evt.ctrlKey || evt.shiftKey || evt.altKey) return;
 
 		if (cell.property === FILE_NAME_PROPERTY) {
-			if (!isInsideLink(evt.target)) return;
-
-			evt.preventDefault();
-			evt.stopPropagation();
-			// 열기 방식은 클릭 시점에 다시 읽는다 — 뷰 옵션을 바꾸면 다음 클릭부터 바로 반영된다.
-			void openTarget(this.app, row.entry.file, this.getOpenMode());
+			this.openFromNameLink(row.entry.file, evt);
 			return;
 		}
 
@@ -976,7 +1723,34 @@ export class PlusTableView extends BasesView {
 		if (this.editing === cell || !isEditableProperty(cell.property)) return;
 		if (!isEditableValueType(cell.valueType)) return;
 		// 알약 셀은 늘 편집 상태다 — 모드 전환이 없으니 여기서 편집기를 띄우지 않는다(알약 쪽이 클릭을 받는다).
-		if (isChipProperty(this.app, cell.property, cell.valueType)) return;
+		if (isChipProperty(this.app, cell.property, cell.valueType)) {
+			/*
+			 * 다만 **셀 여백도 빈자리다**. 알약 누름이 입력칸을 열지 않게 된 뒤로 알약이 칸을 채우면
+			 * 입력칸은 가로 스크롤 끝으로 밀려 안 보이고, 마우스로 여는 자리는 알약 사이 틈뿐이었다(실브라우저 120px 열
+			 * 실측 — 3px). 셀 상자·값 상자 자체를 누른 것만 센다(긍정형) — 알약·x·입력칸·칸 안 빈자리는 이 처리기가
+			 * 캡처 단계라 먼저 보지만 알약 칸이 자기 규칙으로 받는다.
+			 * 스크롤을 막지 않는다 — 입력칸이 보이도록 칸이 밀려야 치는 글자가 보인다.
+			 */
+			if (cell.liveEl && (evt.target === cell.el || evt.target === cell.valueEl)) {
+				evt.preventDefault();
+				evt.stopPropagation();
+				cell.liveEl.focus();
+			}
+			return;
+		}
+
+		/*
+		 * 날짜 칸도 늘 살아 있다(표-1). 입력칸 위 클릭은 브라우저가 알아서 처리하므로 손대지 않고,
+		 * 셀의 빈자리를 눌렀을 때만 그 입력에 포커스를 주고 달력을 띄운다 — 전에 셀 클릭으로 얻던 동작이다.
+		 */
+		if (cell.liveEl) {
+			if (evt.target === cell.liveEl) return;
+
+			evt.preventDefault();
+			evt.stopPropagation();
+			focusDateInput(cell.liveEl);
+			return;
+		}
 
 		evt.preventDefault();
 		evt.stopPropagation();
@@ -1004,7 +1778,7 @@ export class PlusTableView extends BasesView {
 		cell.valueEl.empty();
 		this.editing = cell;
 
-		beginCellEdit({
+		const stop = beginCellEdit({
 			app: this.app,
 			file: entry.file,
 			property,
@@ -1014,17 +1788,30 @@ export class PlusTableView extends BasesView {
 			entry,
 			onDone: () => {
 				this.editing = null;
+				cell.stopEdit = null;
+				cell.editKey = null;
 				cell.el.removeClass('is-editing');
 				// 저장했으면 볼트 변경으로 갱신이 오지만, 취소했을 때도 원래 값을 되살려야 한다.
-				this.onDataUpdated();
+				// 다시 그리는 도중에 끝났으면(대상이 바뀌어 끊었을 때) 그 렌더가 이어서 그리므로 여기서는 안 부른다.
+				if (!this.rendering) this.onDataUpdated();
 			},
 		});
+
+		this.markEditing(cell, entry, property, stop);
 	}
 
 	private createCell(row: PlusRow): PlusCell {
 		const el = row.cellsEl.createDiv({ cls: 'bases-plus-cell' });
 		const valueEl = el.createDiv({ cls: 'bases-plus-value bases-rendered-value' });
-		const cell: PlusCell = { el, valueEl, property: null, valueType: null };
+		const cell: PlusCell = {
+			el,
+			valueEl,
+			property: null,
+			valueType: null,
+			liveEl: null,
+			stopEdit: null,
+			editKey: null,
+		};
 
 		// 코어가 링크에 직접 건 리스너는 defaultPrevented 를 보지 않고 현재 탭에 파일을 연다(renderFileLink).
 		// 캡처 단계에서 먼저 끊어야 한 번 클릭에 두 번 열리지 않는다.
@@ -1071,29 +1858,88 @@ export class PlusTableView extends BasesView {
 	 * 잰 폭은 화면에만 쓰고 `.base` 에는 쓰지 않는다 — 사용자가 정한 값과 섞이면 안 된다.
 	 */
 	private applyAutoWidths(properties: BasesPropertyId[]): void {
+		const needs = this.measureColumns(properties);
+		const last = properties.length - 1;
+
 		for (let i = 0; i < properties.length; i++) {
 			if (this.widths.has(properties[i])) continue;
 
-			const width = this.measureContentWidth(i);
-			applyAutoWidth(this.headerCells[i]?.el, width);
-			for (const row of this.rows) applyAutoWidth(row.cells[i]?.el, width);
+			/*
+			 * 마지막 열은 **남는 자리를 채운다**(C3 · 열이 하나면 그 열이 곧 마지막이라 C1 도 여기서 선다).
+			 * 나머지는 내용에 맞춘 고정 폭이다(C2) — 늘리면 내용 비율이 무너지고, 줄이면 값이 잘린다.
+			 */
+			if (i === last) {
+				applyFillWidth(this.headerCells[i]?.el);
+				for (const row of this.rows) applyFillWidth(row.cells[i]?.el);
+				continue;
+			}
+
+			applyAutoWidth(this.headerCells[i]?.el, needs[i]);
+			for (const row of this.rows) applyAutoWidth(row.cells[i]?.el, needs[i]);
 		}
+
+		this.afterColumnWidths();
 	}
 
 	/**
-	 * 그 열의 내용이 다 보이는 폭. 잘려 있어도 안쪽 요소의 `scrollWidth` 는 원래 내용 폭을 알고 있어서
-	 * (말줄임은 `overflow:hidden` 이 만든 것뿐이다) 따로 재는 판을 만들지 않아도 된다.
-	 * 상·하한은 네이티브와 같은 토큰 기준이다 — 한 열이 화면을 다 먹지 않게 막는다.
+	 * 열 폭 규칙이 칸에 붙은 직후. 표는 할 일이 없고 **타임라인의 연관 행이 여기서 윗줄의 폭을 따라간다** —
+	 * 연관 행은 행 풀(`this.rows`) 밖이라 내용 맞춤(위)과 끄는 중(`applyColumnWidth`)의 칠하기가 닿지 않는다
+	 * (마스터 1.1 확인 발견 2 — 연관 행만 칸 경계 없이 한 칸으로 그려졌다).
 	 */
-	private measureContentWidth(index: number): number {
-		const candidates = [this.headerCells[index]?.labelEl];
-		for (const row of this.rows) {
-			if (row.entry) candidates.push(row.cells[index]?.valueEl);
+	protected afterColumnWidths(): void {}
+
+	/**
+	 * 폭을 안 정한 열마다 **내용이 다 보이는 폭**을 잰다(C2).
+	 *
+	 * 그냥 `scrollWidth` 로는 못 잰다 — 내용이 상자보다 좁으면 그 상자 폭이 나와서, 한 번 넓어진 열이
+	 * 다시 좁아지지 않는다(묶음 1 의 실측: 네 열이 모두 220.75 로 뭉쳤다). 그래서 **코어가 열 폭을 잴 때
+	 * 쓰는 기법을 그대로 쓴다** — 재는 동안만 열을 `width: max-content` 로 풀어 고유 폭을 읽는다
+	 * (app.css:15680 `.bases-td.is-measuring`).
+	 *
+	 * 켜고 끄는 것을 한 번으로 묶어 강제 리플로우를 두 번으로 제한한다. 폭을 다 정해 둔 표에서는
+	 * 아예 켜지 않는다. 끄는 도중에는 호출되지 않는다(`render()` 가 막는다).
+	 */
+	private measureColumns(properties: BasesPropertyId[]): number[] {
+		const needs = properties.map(() => MIN_COLUMN_WIDTH);
+		const pending = properties.some((property, i) => !this.widths.has(property) && i !== properties.length - 1);
+		if (!pending) return needs;
+
+		this.tableEl.addClass('is-measuring');
+		try {
+			for (let i = 0; i < properties.length; i++) {
+				if (this.widths.has(properties[i])) continue;
+
+				needs[i] = this.intrinsicWidth(i);
+			}
+		} finally {
+			this.tableEl.removeClass('is-measuring');
 		}
 
-		let widest = 0;
-		for (const el of candidates) {
-			widest = Math.max(widest, measureContent(el));
+		return needs;
+	}
+
+	/**
+	 * 접힌 그룹의 행인가 — **계획이 정한다.** 행 요소의 `.hidden` 으로 가리지 않는다: 실물 `hide()` 는
+	 * `style.display` 만 바꿔 `.hidden` 이 늘 거짓이다(1.15.0 enhance.js). 감춘 행 = 접힌 그룹의 행 또는
+	 * 풀에 남은 행(`entry` 가 비었다)뿐이라 이 둘로 "지금 안 보이는 행"이 빠짐없이 갈린다.
+	 */
+	protected inCollapsedGroup(row: PlusRow): boolean {
+		if (row.groupId === null || !this.plan) return false;
+
+		return this.plan.groups.some((group) => group.id === row.groupId && group.collapsed);
+	}
+
+	/**
+	 * 그 열에서 가장 넓은 칸의 폭. 재는 동안 셀 자체가 `max-content` 라 상자 폭이 곧 내용 + 여백이다.
+	 * 상·하한은 네이티브와 같은 토큰 기준이다 — 한 열이 화면을 다 먹지 않게 막는다.
+	 */
+	private intrinsicWidth(index: number): number {
+		let widest = measureWidth(this.headerCells[index]?.el);
+
+		for (const row of this.rows) {
+			if (!row.entry || this.inCollapsedGroup(row)) continue;
+
+			widest = Math.max(widest, measureWidth(row.cells[index]?.el));
 		}
 
 		return Math.min(MAX_AUTO_FIT_WIDTH, Math.max(MIN_COLUMN_WIDTH, Math.ceil(widest)));
@@ -1190,6 +2036,8 @@ export class PlusTableView extends BasesView {
 		for (const row of this.rows) {
 			applyWidth(row.cells[index]?.el, width);
 		}
+
+		this.afterColumnWidths();
 	}
 
 	/** 전 열의 폭을 화면에 반영한다. 폭을 되돌렸을 때 내용 맞춤으로 돌아가는 경로이기도 하다. */
@@ -1243,13 +2091,23 @@ function applyWidth(el: HTMLElement | undefined, width: number | undefined): voi
 }
 
 /**
- * 사용자가 정하지 않은 열의 자동 폭. 내용 폭을 기준으로 삼되(`flex-basis`) 남는 자리는 나눠 갖고
- * (`flex-grow: 1`) 내용 아래로는 줄지 않는다(`flex-shrink: 0`) — 그래서 값이 잘리지 않는다.
+ * 폭을 안 정한 **비마지막** 열(C2) — 내용에 맞춘 고정 폭이다. 남는 자리를 나눠 가지면(`flex-grow: 1`)
+ * 열마다 필요 폭이 달라도 똑같이 벌어져 마스터가 지적한 "컬럼별 기본 사이즈가 안 맞는" 그림이 된다.
  */
 function applyAutoWidth(el: HTMLElement | undefined, width: number): void {
 	if (!el) return;
 
-	el.setCssStyles({ flex: `1 0 ${width}px` });
+	el.setCssStyles({ flex: `0 0 ${width}px` });
+}
+
+/**
+ * 폭을 안 정한 **마지막** 열(C3 · 열이 하나면 C1) — 남는 자리를 채워 화면 끝에 닿는다.
+ * 앞 열들의 합이 화면을 넘으면 이 열은 최소 폭까지 줄고 표가 가로로 스크롤한다(C7 · 최소 폭은 CSS 가 지킨다).
+ */
+function applyFillWidth(el: HTMLElement | undefined): void {
+	if (!el) return;
+
+	el.setCssStyles({ flex: '1 1 auto' });
 }
 
 /**
@@ -1283,40 +2141,56 @@ function isInsideLink(target: EventTarget | null): boolean {
 	return isInside(target, LINK_SELECTOR);
 }
 
+/** `target` 이 `root` 이거나 그 안인가. 창 밖으로 나가면 `relatedTarget` 이 null 이라 거짓이다. */
+function isWithin(target: EventTarget | null, root: HTMLElement): boolean {
+	for (let el = target as HTMLElement | null; el; el = el.parentElement) {
+		if (el === root) return true;
+	}
+
+	return false;
+}
+
+/**
+ * 편집 중인 칸이 맡은 대상. 파일 경로와 속성 둘 다 봐야 한다 — 같은 파일의 다른 열, 다른 파일의 같은 열이
+ * 모두 "대상이 바뀐 것" 이다. 경로에는 줄바꿈이 못 들어가므로 구분자로 쓴다.
+ */
+function editKeyOf(entry: BasesEntry, property: BasesPropertyId | null): string {
+	return `${entry.file?.path ?? ''}\n${property ?? ''}`;
+}
+
+/**
+ * 지금 그 상자에 붙어 있는 마지막 **행**. 뒤에서부터 훑다가 행을 만나면 멈춘다.
+ *
+ * "마지막 자식"으로 잡으면 안 된다 — 행 상자에는 행 아닌 것도 산다(드롭 표시자·그룹 헤딩·그룹 푸터).
+ * 지금은 표시자가 맨 앞이라 우연히 맞지만, 끝에 무엇이든 하나 더 붙는 순간 그룹의 끝이 그것을 집는다
+ * (묶음 6 담당이 실물 교차 확인에서 짚어 준 자리다).
+ */
+function lastRowOf(el: HTMLElement): HTMLElement | null {
+	const kids = (el as { children?: ArrayLike<unknown> }).children;
+	if (!kids) return null;
+
+	for (let i = kids.length - 1; i >= 0; i--) {
+		const kid = kids[i] as (HTMLElement & { hasClass?: (cls: string) => boolean }) | undefined;
+		if (typeof kid?.hasClass === 'function' && kid.hasClass('bases-plus-row')) return kid;
+	}
+
+	return null;
+}
+
+/** 화면 상자. 레이아웃이 없는 하네스에서는 0 이 나오므로 능력으로 확인한다. */
+function boxOf(el: HTMLElement | undefined): { top: number; bottom: number } | null {
+	const measurable = el as { getBoundingClientRect?: () => { top: number; bottom: number } } | undefined;
+	if (typeof measurable?.getBoundingClientRect !== 'function') return null;
+
+	const box = measurable.getBoundingClientRect();
+
+	return typeof box?.top === 'number' ? box : null;
+}
+
 function measureWidth(el: HTMLElement | undefined): number {
 	const measurable = el as { offsetWidth?: unknown } | undefined;
 
 	return typeof measurable?.offsetWidth === 'number' ? Math.round(measurable.offsetWidth) : 0;
-}
-
-/**
- * 잘린 내용까지 포함한 폭. 레이아웃이 없는 하네스에서는 0 이라 하한으로 떨어진다.
- *
- * `scrollWidth` 는 그 요소가 **스스로 스크롤 컨테이너가 아닐 때만** 넘치는 내용을 알려 준다.
- * 알약 칸은 안쪽 컨테이너가 `overflow-x: auto` 라 거기서 넘침이 끊기고, 부모는 자기 폭만 돌려준다 —
- * 그래서 태그·목록 열이 내용보다 좁게 잡혔다(마스터 9차 3번). 자식의 넘침까지 함께 본다.
- *
- * 자식 폭에 부모 여백을 더해야 셀 폭이 된다. 여백은 `부모 clientWidth − 자식 clientWidth` 로 얻는다 —
- * 자식이 부모 내용 영역을 가득 채우므로 그 차이가 곧 좌우 여백이다.
- */
-function measureContent(el: HTMLElement | undefined): number {
-	const measurable = el as
-		| { scrollWidth?: unknown; clientWidth?: unknown; children?: ArrayLike<unknown> }
-		| undefined;
-	if (typeof measurable?.scrollWidth !== 'number') return 0;
-
-	let widest = measurable.scrollWidth;
-	const children = measurable.children;
-	if (typeof measurable.clientWidth !== 'number' || !children) return widest;
-
-	for (let i = 0; i < children.length; i++) {
-		const child = children[i] as { scrollWidth?: unknown; clientWidth?: unknown };
-		if (typeof child?.scrollWidth !== 'number' || typeof child.clientWidth !== 'number') continue;
-
-		widest = Math.max(widest, child.scrollWidth + (measurable.clientWidth - child.clientWidth));
-	}
-
-	return widest;
 }
 
 /**
@@ -1408,11 +2282,14 @@ export function tableViewOptions(config: BasesViewConfig, host: PlusTableHost): 
 		{
 			type: 'toggle',
 			key: GROUP_ORDER_ENABLED_KEY,
-			// 행 순서와 **독립된 축**이라 옵션도 따로 둔다(마스터 추가 요구 2026-08-08).
+			// 행 순서와 **독립된 축**이라 옵션도 따로 둔다(마스터 추가 요구).
 			// 그룹이 없을 때도 감추지 않는다 — 조용히 사라지면 사용자가 옵션을 찾아 헤맨다(C1 과 같은 판단).
 			displayName: t('Group manual order'),
 			default: false,
 		},
+		// 그룹에 넣는 방법 — 그룹 이동(이름·손잡이 끌기)과 그룹 `+` 가 읽는다. 정의는 groupSeed 한 곳이다.
+		// 그룹 기준에 쓸 수 있으면(노트 속성·태그·폴더) 감춘다 — 그 기준이 먼저라 이 옵션을 읽지 않는다.
+		...groupSeedOptions(config),
 	];
 }
 

@@ -9,6 +9,7 @@
  *    펼침이 같은 계산을 두 번 하지 않게, 줄은 **전부** 돌려주고 `hidden` 만 따로 센다.
  */
 import { atMidnight } from './timelineAxis';
+import { isWeekend } from '../shared/weekday';
 
 export type CalendarMode = 'month' | 'week';
 
@@ -22,6 +23,15 @@ export const CALENDAR_MODE_CHOICES: Record<CalendarMode, string> = {
 export const WEEK_START_CHOICES: Record<string, string> = {
 	'0': 'Sunday',
 	'1': 'Monday',
+};
+
+/** 달력에 무엇을 세울지(1.1 달력-3). 저장 값은 영어이고 `both` 는 예전 토글의 켬과 같은 뜻이다. */
+export type CalendarItemKinds = 'files' | 'tasks' | 'both';
+
+export const CALENDAR_ITEM_CHOICES: Record<CalendarItemKinds, string> = {
+	files: 'Files only',
+	tasks: 'Tasks only',
+	both: 'Files and tasks',
 };
 
 export type TaskStatus = 'todo' | 'done' | 'cancelled';
@@ -50,6 +60,11 @@ export interface CalendarItem {
 	start: Date;
 	/** 마지막 날(포함). 하루짜리면 start 와 같다. */
 	end: Date;
+	/**
+	 * 종료 값이 없어 **오늘까지 늘린** 항목인가(1.1 달력-6). 늘린 끝은 실제 값이 아니라 그 자리에
+	 * 손잡이를 두지 않고 점선으로 구분한다 — 여기서는 표식만 나르고 그리기는 뷰가 한다.
+	 */
+	extended: boolean;
 	label: string;
 	/** 태스크만. 파일이면 null 이다. */
 	status: TaskStatus | null;
@@ -188,7 +203,7 @@ export function layoutWeek(days: CalendarDay[], items: CalendarItem[], limit: nu
 		place(item, Math.max(0, dayDiff(first, item.start)), Math.min(days.length - 1, dayDiff(first, item.end)));
 	}
 
-	// 하루짜리 파일과 태스크는 섞어 쌓는다 — 태스크를 늘 뒤로 보내면 바쁜 날에 한 줄도 안 보인다(확정 4).
+	// 하루짜리는 **파일이 먼저, 태스크가 나중**이다(마스터 결정 2026-08-28 · 확정 4 개정).
 	for (const item of within.filter((item) => !isMultiDay(item)).sort(compareSingles)) {
 		const col = dayDiff(first, item.start);
 		if (col < 0 || col >= days.length) continue;
@@ -264,13 +279,6 @@ function daysOf(from: Date, count: number, month: number | null, today: Date): C
 	return out;
 }
 
-/** 주말은 토·일이다 — 첫 요일 옵션과 무관하다(무엇이 주말인지는 주가 어디서 시작하든 같다). */
-function isWeekend(date: Date): boolean {
-	const day = date.getDay();
-
-	return day === 0 || day === 6;
-}
-
 function isMultiDay(item: CalendarItem): boolean {
 	return dayDiff(item.start, item.end) > 0;
 }
@@ -286,7 +294,16 @@ function compareSpans(a: CalendarItem, b: CalendarItem): number {
 	return compareLabels(a, b);
 }
 
+/**
+ * 하루짜리 차례. **종류가 맨 앞 기준**이라 파일이 태스크보다 위에 온다(마스터 결정 2026-08-28).
+ *
+ * 뒤집기 전에는 이름순으로 섞어 쌓았다 — 확정 4 가 "태스크를 늘 뒤로 보내면 바쁜 날에 한 줄도 안 보인다"
+ * 를 근거로 그렇게 정한 것이었다. 그 대가는 그대로 살아 있다: `Items per day` 가 3 인 날에 파일이 셋이면
+ * 태스크는 `+N` 안으로 들어간다.
+ */
 function compareSingles(a: CalendarItem, b: CalendarItem): number {
+	if (a.kind !== b.kind) return a.kind === 'file' ? -1 : 1;
+
 	return compareLabels(a, b);
 }
 

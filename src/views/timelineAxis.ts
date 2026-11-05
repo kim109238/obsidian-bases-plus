@@ -189,6 +189,39 @@ export function axisWidth(range: AxisRange): number {
 	return range.unitCount * range.width;
 }
 
+/** 주말 띠와 주 경계선이 설 자리(1.1 타임라인-3). 배경 그라디언트의 위상이 된다. */
+export interface WeekBands {
+	/**
+	 * **일 배율에서만 뜻이 있다.** 주 이상 배율에서는 한 칸이 여러 날이라 그 안의 토·일만 칠할 수 없다 —
+	 * 그때는 꺼진다.
+	 */
+	enabled: boolean;
+	/** 주말 두 칸이 시작하는 자리(px). 토요일의 왼쪽 끝이고 일요일이 그 다음 칸이라 두 칸이 붙어 있다. */
+	weekendLeft: number;
+	/** 주가 시작하는 자리(px). 어느 요일이 첫날인지는 `weekStart` 옵션이 정한다. */
+	weekLeft: number;
+}
+
+/**
+ * 축 원점에서 첫 토요일·첫 주 시작일까지의 거리. 배경은 7칸 주기로 반복하므로 **이 둘만 알면** 축이
+ * 아무리 길어도 요소를 하나도 만들지 않고 띠를 그릴 수 있다(성2 — 격자선과 같은 방식이다).
+ *
+ * 주말이 토·일 두 칸으로 **붙어 있다**는 것이 위상을 하나로 줄여 준다 — 첫 요일 옵션이 무엇이든
+ * 토요일 다음이 일요일이라 주기 안에서 갈라지지 않는다.
+ */
+export function weekBandsOf(range: AxisRange): WeekBands {
+	if (range.unit !== 'day') return { enabled: false, weekendLeft: 0, weekLeft: 0 };
+
+	const originDay = range.origin.getDay();
+
+	return {
+		enabled: true,
+		// 6 = 토요일. 원점이 토요일이면 0 이다.
+		weekendLeft: ((6 - originDay + 7) % 7) * range.width,
+		weekLeft: ((range.weekStart - originDay + 7) % 7) * range.width,
+	};
+}
+
 /**
  * 데이터가 덮는 기간에서 축 범위를 만든다. **오늘을 반드시 포함한다** — 오늘 표시가 화면 밖에 있으면
  * 그 기능이 없는 것과 같다(B3).

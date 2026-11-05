@@ -127,11 +127,37 @@ export function ratioOf(axis: Axis, value: number): number {
 }
 
 /**
- * y 축. **0 을 포함할지는 데이터가 정하고**(전부 양수면 0 부터 · 음수가 섞이면 최소·최대를 감싼다),
- * 눈금은 사람이 읽는 수(1·2·5 계열)로 떨어진다. 축의 위 끝은 데이터 최대가 아니라 **맨 위 눈금**이다 —
- * 데이터 최대로 잡으면 맨 위 눈금이 플롯 밖(음수 좌표)에 그려져 범례를 덮는다(B2).
+ * y 축이 무엇을 감싸는가(1.1 그래프-1).
+ *
+ * - `zero` — 0 을 반드시 포함한다. 지금까지의 동작이고 옵션을 안 건드린 base 가 이것이다
+ * - `data` — 데이터의 최소·최대만 감싼다. "70~75 인 계열이 0~80 축에 눌려 평평해진다" 를 푸는 자리다
+ * - `manual` — 사용자가 적은 min·max 를 그대로 쓴다. **한쪽만 적어도 된다**(나머지는 데이터가 정한다)
  */
-export function buildValueAxis(values: number[], targetTicks: number, locale: string): Axis {
+export type ValueRangeMode = 'zero' | 'data' | 'manual';
+
+export interface ValueRange {
+	mode: ValueRangeMode;
+	/** `manual` 일 때만 본다. 적지 않았으면 null 이고 그 끝은 데이터가 정한다. */
+	min: number | null;
+	max: number | null;
+}
+
+export const AUTO_VALUE_RANGE: ValueRange = { mode: 'zero', min: null, max: null };
+
+/**
+ * y 축. **무엇을 감쌀지는 `range` 가 정하고**(기본은 0 을 포함한다), 눈금은 사람이 읽는 수(1·2·5 계열)로
+ * 떨어진다. 축의 위 끝은 데이터 최대가 아니라 **맨 위 눈금**이다 — 데이터 최대로 잡으면 맨 위 눈금이
+ * 플롯 밖(음수 좌표)에 그려져 범례를 덮는다(B2).
+ *
+ * **직접 지정한 끝은 눈금에 맞춰 늘리지 않는다.** 적은 값이 그대로 축의 끝이라야 "이 구간만 본다" 가
+ * 지켜진다 — 늘리면 잘려 나가는 값의 개수가 적은 것과 달라져 안내 띠가 거짓말을 한다.
+ */
+export function buildValueAxis(
+	values: number[],
+	targetTicks: number,
+	locale: string,
+	range: ValueRange = AUTO_VALUE_RANGE
+): Axis {
 	let min = Number.POSITIVE_INFINITY;
 	let max = Number.NEGATIVE_INFINITY;
 
@@ -147,24 +173,46 @@ export function buildValueAxis(values: number[], targetTicks: number, locale: st
 		max = 1;
 	}
 
-	if (min > 0) min = 0;
-	if (max < 0) max = 0;
-	// 값이 전부 0 이면 범위가 없다 — 축이 한 줄로 무너지지 않게 최소 한 칸을 준다.
+	const fixedMin = range.mode === 'manual' ? range.min : null;
+	const fixedMax = range.mode === 'manual' ? range.max : null;
+
+	if (fixedMin !== null) min = fixedMin;
+	if (fixedMax !== null) max = fixedMax;
+
+	// 0 을 끌어오는 것은 `zero` 일 때뿐이다. `data` 는 값이 있는 구간만 본다.
+	if (range.mode === 'zero') {
+		if (min > 0) min = 0;
+		if (max < 0) max = 0;
+	}
+
+	// 뒤집힌 값을 적었으면 바로잡는다 — 그대로 두면 축이 거꾸로 서서 선이 위아래로 뒤집힌다.
+	if (min > max) {
+		const swap = min;
+		min = max;
+		max = swap;
+	}
+
+	// 범위가 없으면(값이 하나뿐이거나 min=max 를 적었다) 축이 한 줄로 무너지지 않게 최소 한 칸을 준다.
 	if (max === min) max = min + 1;
 
 	const step = niceStep((max - min) / Math.max(1, targetTicks));
-	const from = Math.floor(min / step) * step;
+	// 직접 지정한 끝은 그 자리에 그대로 서고, 자동인 끝만 눈금 경계로 내린다.
+	const from = fixedMin !== null ? min : Math.floor(min / step) * step;
 	const count = Math.max(1, Math.ceil((max - from) / step - 1e-9));
+	const to = fixedMax !== null ? max : from + step * count;
 	const decimals = decimalsFor(step);
 	const ticks: AxisTick[] = [];
 
 	for (let i = 0; i <= count; i++) {
 		// 값을 더해 나가면 0.1 을 열 번 더한 자리에서 오차가 눈금 글자에 드러난다 — 언제나 곱으로 만든다.
 		const value = from + step * i;
+		// 직접 지정한 위 끝을 넘는 눈금은 축 밖이다 — 그리면 글자가 플롯 위로 떠오른다.
+		if (value > to + step * 1e-9) break;
+
 		ticks.push({ value, label: formatNumber(value, decimals, locale) });
 	}
 
-	return { kind: 'number', min: from, max: from + step * count, ticks };
+	return { kind: 'number', min: from, max: to, ticks };
 }
 
 /**
@@ -263,21 +311,34 @@ function fitTicks(width: number, build: (count: number) => AxisTick[]): AxisTick
  * 선 경로. **값이 없는 자리에서 끊는 것이 기본**이다(확정 4) — 자리 번호가 이어지지 않으면 새 조각을 연다.
  * `connect` 면 조각을 하나로 잇는다. 어느 쪽이든 **없는 자리에 점은 찍지 않는다**(F1).
  *
- * @param clip 보이는 가로 구간(px). 창을 잡으면 밖의 점은 버리고 **걸친 선분은 경계에서 끊는다** —
- *   그냥 두면 선이 플롯 밖으로 뻗어 y 눈금 글자와 뷰 바깥까지 덧칠한다.
+ * @param clip 보이는 상자(px). 밖의 점은 버리고 **걸친 선분은 경계에서 끊는다** — 그냥 두면 선이 플롯
+ *   밖으로 뻗어 y 눈금 글자와 뷰 바깥까지 덧칠한다. 가로는 x 창(확정분), 세로는 y 범위다(1.1 그래프-1).
+ *   `top`·`bottom` 을 안 주면 세로로는 자르지 않는다.
  * @returns 조각마다 하나씩인 `d` 문자열. 점이 하나뿐인 조각은 선이 아니라 점이므로 경로를 내지 않는다(D).
  */
 export function linePaths(
 	points: PlotPoint[],
 	connect: boolean,
-	clip?: { from: number; to: number }
+	clip?: { from: number; to: number; top?: number; bottom?: number }
 ): string[] {
 	const out: string[] = [];
 	let current: PlotPoint[] = [];
 	const flush = (): void => {
 		if (current.length === 0) return;
 
-		const pieces = clip ? clipPolyline(current, clip.from, clip.to) : [current];
+		/*
+		 * **가로로 한 번, 세로로 한 번** 자른다. 직사각형으로 자르는 것을 반평면 두 번으로 나눈 것이고,
+		 * 폴리라인은 조각마다 독립이라 순서대로 걸어도 결과가 같다.
+		 */
+		let pieces = clip ? clipPolyline(current, clip.from, clip.to, 'x') : [current];
+		if (clip && clip.top !== undefined && clip.bottom !== undefined) {
+			const stacked: PlotPoint[][] = [];
+			for (const piece of pieces) {
+				for (const cut of clipPolyline(piece, clip.top, clip.bottom, 'y')) stacked.push(cut);
+			}
+			pieces = stacked;
+		}
+
 		for (const piece of pieces) out.push(pathOf(piece));
 		current = [];
 	};
@@ -295,13 +356,17 @@ export function linePaths(
 }
 
 /**
- * 폴리라인을 가로 구간 안으로 자른다. 점은 x 오름차순이라 **경계를 지나는 선분마다 만나는 자리를 계산해**
- * 그 자리를 끝점으로 삼는다 — 안 그러면 창 가장자리에서 선이 짧게 끝나 데이터가 없는 것처럼 보인다.
+ * 폴리라인을 한 축의 구간 안으로 자른다. **경계를 지나는 선분마다 만나는 자리를 계산해** 그 자리를
+ * 끝점으로 삼는다 — 안 그러면 가장자리에서 선이 짧게 끝나 데이터가 없는 것처럼 보인다.
  *
- * 창을 통째로 가로지르는 선분(양쪽 다 밖)도 살린다 — 값 사이가 창보다 넓은 데이터가 그렇다.
+ * 구간을 통째로 가로지르는 선분(양쪽 다 밖)도 살린다 — 값 사이가 구간보다 넓은 데이터가 그렇다.
+ *
+ * @param axis 자를 축. `x` 는 창(확정분), `y` 는 값 범위(1.1 그래프-1)다. 세로는 화면 좌표라
+ *   `from` 이 위쪽이고 `to` 가 아래쪽이지만 판정식은 같다 — 어느 쪽이 큰지만 보면 된다.
  */
-function clipPolyline(points: PlotPoint[], from: number, to: number): PlotPoint[][] {
-	const inside = (point: PlotPoint): boolean => point.x >= from && point.x <= to;
+function clipPolyline(points: PlotPoint[], from: number, to: number, axis: 'x' | 'y'): PlotPoint[][] {
+	const at = (point: PlotPoint): number => (axis === 'x' ? point.x : point.y);
+	const inside = (point: PlotPoint): boolean => at(point) >= from && at(point) <= to;
 	const out: PlotPoint[][] = [];
 	let current: PlotPoint[] = [];
 
@@ -310,21 +375,21 @@ function clipPolyline(points: PlotPoint[], from: number, to: number): PlotPoint[
 
 		if (inside(point)) {
 			// 밖에서 들어온 첫 점이면 경계와 만나는 자리를 먼저 넣는다 — 선이 화면 끝에서 시작한다.
-			if (previous && !inside(previous)) current.push(crossing(previous, point, previous.x < from ? from : to));
+			if (previous && !inside(previous)) current.push(crossing(previous, point, at(previous) < from ? from : to, axis));
 			current.push(point);
 			return;
 		}
 
 		if (previous && inside(previous)) {
-			current.push(crossing(previous, point, point.x < from ? from : to));
+			current.push(crossing(previous, point, at(point) < from ? from : to, axis));
 			out.push(current);
 			current = [];
 			return;
 		}
 
-		// 밖 → 밖. 창을 건너뛰는 선분이면 두 경계 사이만 남긴다.
-		if (previous && ((previous.x < from && point.x > to) || (previous.x > to && point.x < from))) {
-			out.push([crossing(previous, point, from), crossing(previous, point, to)]);
+		// 밖 → 밖. 구간을 건너뛰는 선분이면 두 경계 사이만 남긴다.
+		if (previous && ((at(previous) < from && at(point) > to) || (at(previous) > to && at(point) < from))) {
+			out.push([crossing(previous, point, from, axis), crossing(previous, point, to, axis)]);
 		}
 	});
 
@@ -333,12 +398,15 @@ function clipPolyline(points: PlotPoint[], from: number, to: number): PlotPoint[
 	return out;
 }
 
-/** 두 점을 잇는 직선이 그 x 에서 갖는 자리. 자리 번호는 뒤 점 것을 물려받는다(끊김 판정은 이미 끝났다). */
-function crossing(a: PlotPoint, b: PlotPoint, x: number): PlotPoint {
-	const span = b.x - a.x;
-	const ratio = span === 0 ? 0 : (x - a.x) / span;
+/** 두 점을 잇는 직선이 그 자리에서 갖는 좌표. 자리 번호는 뒤 점 것을 물려받는다(끊김 판정은 이미 끝났다). */
+function crossing(a: PlotPoint, b: PlotPoint, cut: number, axis: 'x' | 'y'): PlotPoint {
+	const span = axis === 'x' ? b.x - a.x : b.y - a.y;
+	const start = axis === 'x' ? a.x : a.y;
+	const ratio = span === 0 ? 0 : (cut - start) / span;
 
-	return { x, y: a.y + (b.y - a.y) * ratio, slot: b.slot };
+	return axis === 'x'
+		? { x: cut, y: a.y + (b.y - a.y) * ratio, slot: b.slot }
+		: { x: a.x + (b.x - a.x) * ratio, y: cut, slot: b.slot };
 }
 
 /**

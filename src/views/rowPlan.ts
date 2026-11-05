@@ -225,6 +225,34 @@ export function groupIdOf(group: SourceGroup): string {
 }
 
 /**
+ * 묶음마다 든 노트의 경로 — 묶음 id → 경로들이고, 경로는 `order`(계획의 화면 순서) 차례다. 자르기 전 원본 그룹에서
+ * 모으므로 페이지·`Show all` 에 가린 노트도 센다. 그룹 대상 속성이 폴더인 수식 보드가 옮길 폴더를 이것으로 정한다
+ * (groupSeed `homesOf`). 뷰가 그릴 때 한 번 센다 — 끄는 동안 매 포인터 이동마다 세지 않는다.
+ * 차례에 없는 노트는 원본 차례로 뒤에 붙는다(정렬이 안정적이다).
+ */
+export function groupMemberLists(groups: SourceGroup[], order: readonly string[]): Map<string, string[]> {
+	const rank = new Map<string, number>();
+	order.forEach((path, index) => rank.set(path, index));
+
+	const lists = new Map<string, string[]>();
+	for (const group of groups) {
+		const id = groupIdOf(group);
+		const list = lists.get(id) ?? [];
+		lists.set(id, list);
+
+		for (const entry of group.entries) {
+			const path = entry.file?.path;
+			if (path) list.push(path);
+		}
+	}
+
+	const last = order.length;
+	for (const list of lists.values()) list.sort((a, b) => (rank.get(a) ?? last) - (rank.get(b) ?? last));
+
+	return lists;
+}
+
+/**
  * 계획을 세운다. 계산 순서가 고정이고 그 순서가 곧 규칙이다.
  *
  * 1. 수동 순서 — `manualOrder && !sorted` 일 때만
