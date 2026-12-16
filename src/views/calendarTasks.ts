@@ -17,8 +17,17 @@ export interface CalendarTask {
 	line: number;
 	status: TaskStatus;
 	text: string;
-	/** 달력에서 **설 칸**. 어느 날짜를 쓸지는 상태가 정한다(`taskDateFor`). */
+	/**
+	 * 달력에서 **설 칸**. 어느 날짜를 쓸지는 상태가 정한다(`taskDateFor`). 막대로 서는 태스크면 막대의 마지막 날(기한)이다.
+	 */
 	date: Date;
+	/**
+	 * 막대의 첫날(1.2 요구 26). 미완 태스크에 시작(🛫)과 기한(📅)이 둘 다 있으면 시작이고, 그 밖에는 `date` 와 같다
+	 * — 하루짜리다. 규칙은 `taskSpanFor` 하나다.
+	 */
+	start: Date;
+	/** 기한(📅). 지난 미완료 목록(1.2 요구 30)이 이 값을 본다 — 완료일·취소일 칸에 선 태스크도 기한은 따로 있다. */
+	due: Date | null;
 }
 
 /**
@@ -163,7 +172,15 @@ export class CalendarTaskSource {
 			const parsed = parseTaskLine(rows[line] ?? '');
 			if (!parsed || !parsed.date) continue;
 
-			tasks.push({ path: file.path, line: line + 1, ...parsed, date: parsed.date });
+			tasks.push({
+				path: file.path,
+				line: line + 1,
+				status: parsed.status,
+				text: parsed.text,
+				date: parsed.date,
+				start: parsed.start ?? parsed.date,
+				due: parsed.due,
+			});
 		}
 
 		this.parsed.set(file.path, { mtime, tasks });
@@ -176,21 +193,28 @@ export class CalendarTaskSource {
  * 태스크 줄 하나를 읽는다. 지원 표기는 **이모지만**이다(마스터 확정) — dataview 인라인 필드(`due::`)를
  * 쓰는 줄은 날짜가 안 잡혀 달력에 안 나온다. 그 한계는 뷰 옵션 설명에 적혀 있다(함정 B).
  */
-export function parseTaskLine(line: string): { status: TaskStatus; text: string; date: Date | null } | null {
+export function parseTaskLine(
+	line: string
+): { status: TaskStatus; text: string; date: Date | null; start: Date | null; due: Date | null } | null {
 	const match = /^\s*(?:[-*+]|\d+[.)])\s+\[(.)\]\s*(.*)$/.exec(line);
 	if (!match) return null;
 
 	const body = match[2];
 	const status = taskStatusOf(match[1]);
+	const due = emojiDate(body, '📅');
+	const span = taskSpanFor(status, {
+		start: emojiDate(body, '🛫'),
+		due,
+		done: emojiDate(body, '✅'),
+		cancelled: emojiDate(body, '❌'),
+	});
 
 	return {
 		status,
 		text: cleanTaskText(body),
-		date: taskDateFor(status, {
-			due: emojiDate(body, '📅'),
-			done: emojiDate(body, '✅'),
-			cancelled: emojiDate(body, '❌'),
-		}),
+		date: span ? span.end : null,
+		start: span ? span.start : null,
+		due,
 	};
 }
 
@@ -217,6 +241,29 @@ export function taskDateFor(
 }
 
 /**
+ * 태스크가 달력에서 차지하는 날들(1.2 요구 26 · 마스터 답 12번 ⓐ).
+ *
+ * - **미완 태스크에 시작(🛫)과 기한(📅)이 둘 다 있으면** 시작부터 기한까지 이어진 막대다
+ * - 그 밖에는 `taskDateFor` 가 정한 칸 하나다 — 완료·취소는 지금처럼 완료일·취소일 칸에 선다
+ * - 시작이 기한보다 늦게 적힌 줄은 막대를 만들 수 없어 기한 칸 하나로 둔다(거꾸로 된 막대를 그리지 않는다)
+ *
+ * 두 수집 경로(자체 파서·Tasks 캐시)가 이 함수 하나를 부른다 — `taskDateFor` 와 같은 이유다.
+ */
+export function taskSpanFor(
+	status: TaskStatus,
+	dates: { start: Date | null; due: Date | null; done: Date | null; cancelled: Date | null }
+): { start: Date; end: Date } | null {
+	const cell = taskDateFor(status, dates);
+	if (!cell) return null;
+
+	if (status === 'todo' && dates.start && dates.due && dates.start.getTime() < dates.due.getTime()) {
+		return { start: dates.start, end: dates.due };
+	}
+
+	return { start: cell, end: cell };
+}
+
+/**
  * 상태 문자는 **이진이 아니다**(함정 A). 마스터 볼트에 `- [-]` 취소가 실사용 중이라
  * `[x]` 만 완료로 보면 취소된 일이 달력에 살아 있는 일로 남는다.
  *
@@ -231,8 +278,9 @@ export function taskStatusOf(symbol: string): TaskStatus {
 }
 
 /**
- * 그 이모지 뒤의 `YYYY-MM-DD`. 배치에 쓰는 것은 기한(📅)·완료일(✅)·취소일(❌) 셋이고,
- * 시작(🛫)·예정(⏳)은 읽지 않는다 — 그 둘은 "언제 할 수 있는가"라 칸을 정하는 값이 아니다.
+ * 그 이모지 뒤의 `YYYY-MM-DD`. 배치에 쓰는 것은 기한(📅)·완료일(✅)·취소일(❌)과 막대의 시작(🛫)이다.
+ * 시작은 기한과 **함께 있을 때만** 막대의 첫날이 된다(1.2 요구 26) — 혼자서는 칸을 정하지 않는다.
+ * 예정(⏳)은 읽지 않는다.
  */
 function emojiDate(text: string, mark: string): Date | null {
 	const match = new RegExp(`${mark}\\s*(\\d{4}-\\d{2}-\\d{2})`, 'u').exec(text);
@@ -294,6 +342,7 @@ function groupTasks(payload: unknown): Map<string, CalendarTask[]> {
 
 function readPluginTask(raw: unknown): CalendarTask | null {
 	const task = raw as {
+		startDate?: unknown;
 		dueDate?: unknown;
 		doneDate?: unknown;
 		cancelledDate?: unknown;
@@ -307,23 +356,31 @@ function readPluginTask(raw: unknown): CalendarTask | null {
 
 	const status = pluginStatusOf(task.status);
 	/*
-	 * Tasks 는 완료일·취소일도 갖고 있다. **자체 파서와 같은 규칙 함수**를 태워 두 경로가 갈라지지 않게 한다 —
+	 * Tasks 는 시작일·완료일·취소일도 갖고 있다. **자체 파서와 같은 규칙 함수**를 태워 두 경로가 갈라지지 않게 한다 —
 	 * 서드파티 내부 계약이라 필드가 없거나 모양이 바뀌면 그 날짜만 null 이 되고 규칙은 그대로 선다.
+	 *
+	 * 필드 이름은 Tasks 8.6.0 번들에서 확인했다 — `Task` 생성자가 `_startDate`·`_dueDate`·`_doneDate`·`_cancelledDate`
+	 * 를 세우고(main.js 701474 바이트) 같은 이름의 getter 가 moment 사본을 돌려준다(705804–706492 바이트).
+	 * getter 라 펼치기(`{...task}`)로 옮기면 사라진다 — 여기서처럼 속성으로 바로 읽어야 한다.
 	 */
-	const date = taskDateFor(status, {
-		due: readMomentDate(task.dueDate),
+	const due = readMomentDate(task.dueDate);
+	const span = taskSpanFor(status, {
+		start: readMomentDate(task.startDate),
+		due,
 		done: readMomentDate(task.doneDate),
 		cancelled: readMomentDate(task.cancelledDate),
 	});
 	const path = firstString(task.taskLocation?.path, task.taskLocation?._path, task.path);
-	if (!date || !path) return null;
+	if (!span || !path) return null;
 
 	return {
 		path,
 		line: typeof task.lineNumber === 'number' ? task.lineNumber : numberOr(task.taskLocation?.lineNumber, 0),
 		status,
 		text: typeof task.description === 'string' ? task.description : '',
-		date,
+		date: span.end,
+		start: span.start,
+		due,
 	};
 }
 

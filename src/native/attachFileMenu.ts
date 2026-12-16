@@ -63,7 +63,12 @@ class ContextTargetTracker {
 	private lastTarget: ClosestCapable | null = null;
 
 	constructor(plugin: Plugin) {
-		this.observe(plugin, document);
+		/*
+		 * 메인 창의 문서다 — 팝아웃은 아래 `window-open` 이 창마다 따로 붙인다. `activeDocument`(초점 창의 문서)는 쓰지 않는다:
+		 * 리스너는 붙인 문서에 계속 남으므로, 켜는 순간 팝아웃에 초점이 있으면 메인 창이 빠진다. 플러그인 코드가 도는
+		 * `window` 는 메인 창이라 `window.document` 가 그대로 메인 창의 문서다(공식 lint `prefer-active-doc` 가 짚은 자리).
+		 */
+		this.observe(plugin, window.document);
 
 		// 새 창(팝아웃)은 document 가 따로다. 붙여 주지 않으면 그쪽에서만 항목이 안 뜬다.
 		plugin.registerEvent(

@@ -294,39 +294,57 @@ class BarColorModal extends Modal {
 	}
 
 	private palette(swatchesEl: HTMLElement, current: BarColor | null, onPick: (color: BarColor) => void): void {
-		for (let slot = 1; slot <= PALETTE_SIZE; slot++) {
-			const swatchEl = this.swatch(swatchesEl, t('Color {{index}}', { index: slot }), barColorCss(slot), current === slot);
-			swatchEl.setAttr('data-slot', String(slot));
-			swatchEl.addEventListener('click', () => onPick(slot));
-		}
+		renderPaletteSwatches(swatchesEl, current, onPick);
 	}
 
-	/**
-	 * 직접 고르는 색(1.1 공통-3). `ColorComponent` 는 공개 클래스이고 그 안의 `input[type=color]` 은
-	 * **`change` 에서만** 값을 낸다(설치본 1.13.7 실측) — 색을 끄는 동안 `.base` 를 매번 쓰지 않는다.
-	 *
-	 * 아직 직접 고른 색이 없으면 검정을 씌워 둔다 — 코어 캔버스 색 선택기가 쓰는 방식 그대로다.
-	 */
 	private custom(swatchesEl: HTMLElement, current: BarColor | null, onPick: (color: BarColor) => void): void {
-		const hex = typeof current === 'string' ? current : null;
-		const customEl = swatchesEl.createDiv({ cls: 'bases-plus-bar-color-custom' });
-		customEl.setAttr('aria-label', t('Custom color'));
-		customEl.toggleClass('is-selected', hex !== null);
-
-		new ColorComponent(customEl).setValue(hex ?? CUSTOM_SEED).onChange((value) => {
-			const color = readBarColor(value);
-			if (color !== null) onPick(color);
-		});
+		renderCustomSwatch(swatchesEl, current, onPick);
 	}
 
 	private swatch(swatchesEl: HTMLElement, label: string, paint: string, selected: boolean): HTMLElement {
-		const swatchEl = swatchesEl.createEl('button', {
-			cls: 'bases-plus-bar-color-swatch',
-			attr: { type: 'button', 'aria-label': label },
-		});
-		swatchEl.setCssStyles({ backgroundColor: paint });
-		swatchEl.toggleClass('is-selected', selected);
-
-		return swatchEl;
+		return renderSwatch(swatchesEl, label, paint, selected);
 	}
+}
+
+/**
+ * 색 고르기 한 줄 — **팔레트 아홉 + 직접 고르기**. 막대 색 대화상자(타임라인·달력)와 칸반 열 색 줄이 이 함수들을 함께 쓴다 —
+ * 세 뷰의 색 고르기가 같은 모양·같은 저장 형태(팔레트 번호 또는 hex)다.
+ */
+export function renderPaletteSwatches(swatchesEl: HTMLElement, current: BarColor | null, onPick: (color: BarColor) => void): void {
+	for (let slot = 1; slot <= PALETTE_SIZE; slot++) {
+		const swatchEl = renderSwatch(swatchesEl, t('Color {{index}}', { index: slot }), barColorCss(slot), current === slot);
+		swatchEl.setAttr('data-slot', String(slot));
+		swatchEl.addEventListener('click', () => onPick(slot));
+	}
+}
+
+/**
+ * 직접 고르는 색(1.1 공통-3). `ColorComponent` 는 공개 클래스이고 그 안의 `input[type=color]` 은
+ * **`change` 에서만** 값을 낸다(설치본 1.13.7 실측) — 색을 끄는 동안 `.base` 를 매번 쓰지 않는다.
+ *
+ * 아직 직접 고른 색이 없으면 검정을 씌워 둔다 — 코어 캔버스 색 선택기가 쓰는 방식 그대로다.
+ */
+export function renderCustomSwatch(swatchesEl: HTMLElement, current: BarColor | null, onPick: (color: BarColor) => void): HTMLElement {
+	const hex = typeof current === 'string' ? current : null;
+	const customEl = swatchesEl.createDiv({ cls: 'bases-plus-bar-color-custom' });
+	customEl.setAttr('aria-label', t('Custom color'));
+	customEl.toggleClass('is-selected', hex !== null);
+
+	new ColorComponent(customEl).setValue(hex ?? CUSTOM_SEED).onChange((value) => {
+		const color = readBarColor(value);
+		if (color !== null) onPick(color);
+	});
+
+	return customEl;
+}
+
+export function renderSwatch(swatchesEl: HTMLElement, label: string, paint: string, selected: boolean): HTMLElement {
+	const swatchEl = swatchesEl.createEl('button', {
+		cls: 'bases-plus-bar-color-swatch',
+		attr: { type: 'button', 'aria-label': label },
+	});
+	swatchEl.setCssStyles({ backgroundColor: paint });
+	swatchEl.toggleClass('is-selected', selected);
+
+	return swatchEl;
 }

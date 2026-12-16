@@ -79,7 +79,7 @@ export class BasesPlusSettingTab extends PluginSettingTab {
 				name: t('Calendar tasks'),
 				// 한 줄로 둔다 — 이어 붙이면 사전의 원문과 글자가 달라져 번역이 조용히 안 걸린다.
 				desc: t(
-					'The calendar reads dates written with the Tasks emoji syntax: a done task uses its ✅ date, a cancelled task its ❌ date, and everything else the 📅 due date. Dates written as Dataview inline fields (due::) only show up when the Tasks plugin is installed.'
+					'The calendar reads dates written with the Tasks emoji syntax: a done task uses its ✅ date, a cancelled task its ❌ date, and everything else the 📅 due date; an open task that also has a 🛫 start date spans from its start to its due date. Dates written as Dataview inline fields (due::) only show up when the Tasks plugin is installed.'
 				),
 			},
 		];

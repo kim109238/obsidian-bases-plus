@@ -1,5 +1,5 @@
 import { Modal, WorkspaceLeaf } from 'obsidian';
-import type { App, Editor, HoverPopover, MarkdownFileInfo, TFile } from 'obsidian';
+import type { App, Editor, HoverPopover, KeymapContext, MarkdownFileInfo, TFile } from 'obsidian';
 import type { OpenMode } from './openTarget';
 import { t } from './i18n';
 
@@ -8,15 +8,17 @@ import { t } from './i18n';
  *
  * **편집기 머리띠(`.view-header`)를 감추지 않는다**(0828 개정). 그 안에 더보기 메뉴·고칠 수 있는 제목·
  * 읽기 전환이 들어 있고, 감추면 모달이 편집 화면과 달라진다. 우리 머리띠를 따로 그리던 것은 그래서 없앴다.
- * 근거는 [[추가 조사- 모달 방식과 두 결함]] 과제 1.
+ * 근거는 [[디자인- 모달·테이블 UI 기준#A1. 통일 규칙]].
  *
  * **이 파일이 비공개 API 접근을 전부 격리한다. 다른 곳에 늘리지 않는다.**
  * 1. `createDetachedLeaf()` — `WorkspaceLeaf` 생성자가 `obsidian.d.ts` 에 없다. 캐스팅 1지점.
  * 2. `ModalEditorInfo.getMode()` — `MarkdownFileInfo`(d.ts:3954)에 없는데 코어 커맨드 래퍼가 부른다. 비공개 계약 1지점.
  * 3. `readPropertiesInDocument()` — `Vault.getConfig` 가 공개 타입이 아니다. 안내 문구용 읽기 전용.
+ * 4. `NoteModal.onEscapeKey()` — 코어 `Modal` 이 생성자에서 Esc 를 묶는 메서드다. d.ts 에 없다. 덮어쓰기 1지점.
  *
- * 셋 다 실패해도 예외가 밖으로 나가지 않는다 — 1번이 실패하면 호출부가 새 탭으로 폴백하고,
- * 2번이 거절당하면 슬래시 커맨드만 예전처럼 동작하며, 3번이 실패하면 안내를 생략한다.
+ * 넷 다 실패해도 예외가 밖으로 나가지 않는다 — 1번이 실패하면 호출부가 새 탭으로 폴백하고,
+ * 2번이 거절당하면 슬래시 커맨드만 예전처럼 동작하며, 3번이 실패하면 안내를 생략하고,
+ * 4번 이름이 바뀌면 덮어쓰기가 안 불려 Esc 가 예전처럼(가짜 Esc 에도) 닫을 뿐이다.
  */
 export interface NoteModalAction {
 	mode: OpenMode;
@@ -125,6 +127,27 @@ class NoteModal extends Modal {
 		// (팝업이 떠 있을 때 그 자리에서 예외가 날 수 있다). 참조 구현도 이 순서다.
 		detachQuietly(this.leaf);
 		this.contentEl.empty();
+	}
+
+	/**
+	 * **사람이 누른 Esc 로만 닫는다**(1.2 — 쓰는 중에 모달이 저절로 닫히던 결함).
+	 *
+	 * 코어 키맵은 window 캡처 keydown 을 진짜 입력인지 보지 않고 맨 위 스코프에 넘기고(1.15.1 app.js 오프셋
+	 * 1129724·1130669), 코어 `Modal` 은 생성자에서 Esc 를 이 메서드에 묶는다(오프셋 1196606). 그래서 다른
+	 * 플러그인이 자기 팝업을 닫으려고 문서에 쏜 가짜 Esc 가 이 모달을 닫았다 — Datepicker 는 커서가 날짜에
+	 * 서거나 떠날 때, 자기 날짜 커맨드를 쓸 때마다 50ms 뒤 문서에 Esc 를 쏜다. 탭에서는 받을 모달이 없어 안 드러난다.
+	 *
+	 * 진짜 Esc 는 코어 처리에 그대로 넘긴다. 키맵이 부르는 모양(`func(evt, ctx)`)대로 인자를 다 넘기고 반환값을
+	 * 돌려준다 — 키맵은 false 를 받으면 기본 동작과 전파를 막는다(오프셋 1130669).
+	 * 편집기 안 제안 목록(`[[`·슬래시·날짜)이 떠 있을 때의 Esc 는 애초에 여기까지 오지 않는다 — 제안 목록은 열 때
+	 * 자기 스코프를 키맵 맨 위에 올리고(오프셋 1599528) Esc 에 false 를 돌려줘 키맵이 거기서 멈춘다(오프셋 1599141).
+	 * 이 메서드를 부르는 것은 코어뿐이라, 코어 쪽 이름이 바뀌면 여기는 아예 안 불린다(그때는 예전 동작).
+	 */
+	onEscapeKey(evt: KeyboardEvent, ctx: KeymapContext): unknown {
+		if (!evt.isTrusted) return;
+
+		const core = (Modal.prototype as unknown as { onEscapeKey?: (evt: KeyboardEvent, ctx: KeymapContext) => unknown }).onEscapeKey;
+		return core?.call(this, evt, ctx);
 	}
 
 	/**

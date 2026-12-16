@@ -1,5 +1,6 @@
 import { BasesView, Menu, Notice, setIcon, setTooltip } from 'obsidian';
 import type {
+	App,
 	BasesAllOptions,
 	BasesEntry,
 	BasesPropertyId,
@@ -12,8 +13,8 @@ import type {
 import { appLanguage, t, translateChoices } from '../shared/i18n';
 import { DEFAULT_OPEN_MODE, addOpenItem, openModeChoices, openTarget, resolveOpenMode } from '../shared/openTarget';
 import type { OpenMode } from '../shared/openTarget';
-import { readConfigProperty } from '../shared/viewConfig';
-import { CARD_GLYPHS, openCardValueMenu, renderCardProps } from '../shared/cardBody';
+import { OPTION_GROUPS, optionGroup, readConfigProperty } from '../shared/viewConfig';
+import { CARD_GLYPHS, holdCardPick, pickCardValue, releaseCardPicks, renderCardPill, renderCardProps } from '../shared/cardBody';
 import type { CardPropRow, CardPropsHost } from '../shared/cardBody';
 import {
 	NewItemFolderMove,
@@ -25,9 +26,8 @@ import {
 	planGroupSeed,
 	seedGroupValue,
 } from '../shared/groupSeed';
-import { readEditableValue, toggleCheckbox } from './cellEditor';
-import { collectValues } from './valueOrder';
-import { COLOR_BY_KEY, barColorCss, barColorFor, readBarColors, readDefaultColor, resolveBarColors } from './barColors';
+import { isCheckboxForm, isCheckboxProperty, isEditableProperty, readEditableValue, toggleCheckbox } from './cellEditor';
+import { barColorCss, readBarColor, renderCustomSwatch, renderPaletteSwatches, renderSwatch } from './barColors';
 import type { BarColor } from './barColors';
 import {
 	GROUP_ORDER_ENABLED_KEY,
@@ -57,6 +57,49 @@ const OPEN_MODE_KEY = 'openMode';
  */
 const CARD_LIMIT_KEY = 'cardLimit';
 const CARDS_PER_COLUMN_KEY = 'cardsPerColumn';
+/**
+ * 카드 제목 줄내림(1.2 요구 18 — "제목, 줄내림 할지 여부 필요", 마스터 답 8번 ⓑ 세 갈래). 기본은 1.1 화면 그대로 두 줄이다
+ * (팀 결정 1). 달력의 `Wrap item text` 토글과 이름을 맞추지 않은 것은 두 값이 아니라 셋이라서다.
+ */
+const TITLE_LINES_KEY = 'titleLines';
+type TitleLines = 'one' | 'two' | 'all';
+const DEFAULT_TITLE_LINES: TitleLines = 'two';
+/**
+ * 열 폭(1.2 요구 13 — "사이즈 조절 되도록", 마스터 답 5번 ⓐ). 열 경계를 끌어 **모든 열을 같은 폭**으로 정하고 base 에
+ * 저장한다. 비어 있으면 CSS 기본(`--bases-plus-kb-col-width`)이다 — 쓰던 base 는 끌기 전까지 그대로다(팀 결정 1).
+ * 열마다 따로 두지 않는 이유는 디자인 B2 — 같은 카드가 열마다 다른 모습이 되지 않게 한다.
+ */
+const COLUMN_WIDTH_KEY = 'columnWidth';
+/** 카드 제목 한 줄에 서너 글자는 남는 폭 — 그보다 좁으면 값 알약과 제목이 서로를 지운다. */
+const MIN_COLUMN_WIDTH = 160;
+/** 노트 본문 폭(`--file-line-width` 700px)에 열 하나가 겨우 드는 폭. 그 이상은 보드가 칸반이 아니라 목록이 된다. */
+const MAX_COLUMN_WIDTH = 640;
+/**
+ * 열 색(1.2 요구 15·20 — "색상은 백그라운드 색상으로. 위에서 바로 설정"). 열 머리의 팔레트 단추로 **그 열 값의 색**을 고르고
+ * 열 배경을 그 색으로 옅게 칠한다. 저장 형태는 `{ 그룹 값: 팔레트 번호 }` 다 — 카드 색(`Color by` · `barColors`)과 키를
+ * 나눈다. 카드 색은 아무 속성으로나 고르는 것이라, 한 표에 섞으면 열 값과 다른 속성의 값이 한 이름으로 부딪친다.
+ * 정하지 않은 열은 칠하지 않는다 — 쓰던 base 는 고르기 전까지 그대로다(팀 결정 1).
+ */
+const COLUMN_COLORS_KEY = 'columnColors';
+const TITLE_LINES_CHOICES: Record<TitleLines, string> = {
+	one: 'One line',
+	two: 'Two lines',
+	all: 'Full title',
+};
+/**
+ * 카드 높이. 카드 안 여백과 간격을
+ * 함께 고른다(최소 높이는 두지 않는다 — 걸면 내용이 위에 붙고 아래만 빈다). 기본은 **보통**(여백 12 · 제목–속성 6 · 속성 줄 사이 4)이다.
+ * 좁게는 여백 8 · 4 · 2 로 1.2 에 가까운 촘촘한 카드, 넓게는 위아래 16 · 8 · 6. 값은 CSS 가 가진다(styles.css `is-card-…`) — 뷰는
+ * 클래스 하나만 건다.
+ */
+const CARD_HEIGHT_KEY = 'cardHeight';
+type CardHeight = 'compact' | 'medium' | 'large';
+const DEFAULT_CARD_HEIGHT: CardHeight = 'medium';
+const CARD_HEIGHT_CHOICES: Record<CardHeight, string> = {
+	compact: 'Compact',
+	medium: 'Medium',
+	large: 'Large',
+};
 
 const CARD_LIMIT_CHOICES: Record<string, string> = {
 	all: 'Show all',
@@ -87,6 +130,8 @@ interface CardEl {
 	el: HTMLElement;
 	headEl: HTMLElement;
 	checkEl: HTMLElement;
+	/** 제목 앞자리가 체크박스가 아닐 때 서는 알약 — 달력 칩과 같은 클래스·같은 동작이다(칸반 기준 F 7번). */
+	leadPillEl: HTMLElement;
 	titleEl: HTMLElement;
 	pillEl: HTMLElement;
 	propsEl: HTMLElement;
@@ -100,6 +145,13 @@ interface CardEl {
 interface ColumnEl {
 	el: HTMLElement;
 	headEl: HTMLElement;
+	/** 열 오른쪽 경계의 폭 손잡이 — 표 열 폭 손잡이와 같은 모습이다(1.2 요구 13). */
+	resizerEl: HTMLElement;
+	/** 열 색 단추와 그 아래 펼치는 색 줄(1.2 요구 15·20). */
+	paletteEl: HTMLElement;
+	swatchesEl: HTMLElement;
+	/** 색 줄을 세운 그룹 — 펼친 동안 같은 줄을 지키려고 기억한다. */
+	swatchesFor: string | null;
 	valueEl: HTMLElement;
 	countEl: HTMLElement;
 	addEl: HTMLElement;
@@ -111,7 +163,16 @@ interface ColumnEl {
 	groupId: string | null;
 }
 
-/** 카드를 잡았지만 아직 3px 을 안 넘긴 상태. 넘기면 그때 드래그가 시작된다(D4). */
+/** 열 폭을 끄는 중. 놓을 때 한 번 저장한다 — 끄는 동안 쓰면 `.base`(임베드면 호스트 노트)를 그만큼 다시 쓴다. */
+interface ColumnResize {
+	pointerId: number;
+	handleEl: HTMLElement;
+	startX: number;
+	startWidth: number;
+	width: number;
+}
+
+/** 카드나 열 머리를 잡았지만 아직 3px 을 안 넘긴 상태. 넘기면 그때 드래그가 시작된다(D4). */
 interface PendingDrag {
 	id: string;
 	pointerId: number;
@@ -138,10 +199,14 @@ export class PlusKanbanView extends BasesView {
 	private readonly noticeEl: HTMLElement;
 	private readonly boardEl: HTMLElement;
 	private readonly indicatorEl: HTMLElement;
+	/** 열 차례를 바꿀 때 서는 **세로** 표시자(1.2 요구 17) — 표 열 머리의 표시자와 같은 클래스다. */
+	private readonly columnIndicatorEl: HTMLElement;
 	private readonly errorEl: HTMLElement;
 	private readonly columns: ColumnEl[] = [];
 	private readonly cardProps: CardPropsHost;
 	private readonly cardDrag: OrderDrag;
+	/** 열 머리를 끌어 열 차례를 바꾼다(1.2 요구 17). 카드 끌기와 같은 모듈이고 방향만 가로다. */
+	private readonly columnDrag: OrderDrag;
 
 	/** 열마다 보고 있는 페이지. 저장하지 않는다 — 보는 위치이지 뷰 설정이 아니다(표와 같은 판단). */
 	private readonly columnPages = new Map<string, number>();
@@ -171,6 +236,11 @@ export class PlusKanbanView extends BasesView {
 	 */
 	private readonly groupHomes = new Map<string, string>();
 	private pending: PendingDrag | null = null;
+	/** 열 머리를 눌렀다 — 3px 을 넘기면 열 끌기가 시작된다. 그 전에 떼면 클릭이다(`+` 는 머리 안에 있다). */
+	private pendingColumn: PendingDrag | null = null;
+	/** 색 줄을 펼친 열. 한 번에 하나다 — 저장하지 않는다(보는 상태다). */
+	private swatchingColumn: string | null = null;
+	private resize: ColumnResize | null = null;
 	/** 다른 열 위에 있다 — 놓으면 값이 바뀐다. */
 	private dropColumn: ColumnEl | null = null;
 	private dragEndedAt = 0;
@@ -193,17 +263,19 @@ export class PlusKanbanView extends BasesView {
 		this.boardEl = this.rootEl.createDiv({ cls: 'bases-plus-kb-board' });
 		// 표시자는 **보드에 하나**다 — 열마다 두면 "지금 어디로 가는가"가 화면에 여러 곳이 된다(D2).
 		this.indicatorEl = this.boardEl.createDiv({ cls: 'bases-plus-drop-indicator' });
+		this.columnIndicatorEl = this.boardEl.createDiv({ cls: 'bases-plus-column-drop bases-plus-kb-col-drop' });
 		this.errorEl = createErrorEl(this.rootEl);
 
-		const self = this;
+		// getter 안의 `this` 는 host 객체라 뷰의 config 는 화살표 함수로 읽는다(그 안의 `this` 는 뷰다).
+		const currentConfig = (): BasesViewConfig => this.config;
 		this.cardProps = {
 			app: this.app,
 			// `config` 는 팩토리가 끝난 뒤에 붙으므로 **읽을 때** 본다(생성자에서 잡으면 undefined 다).
 			get config() {
-				return self.config;
+				return currentConfig();
 			},
 			refresh: () => this.onDataUpdated(),
-			openValueMenu: (entry, property, evt) => this.openValueMenu(entry, property, evt),
+			openValueMenu: (entry, property, el, replace) => this.openValueMenu(entry, property, el, replace),
 			bind: (el, type, callback) => this.registerDomEvent(el, type, callback),
 		};
 
@@ -217,6 +289,20 @@ export class PlusKanbanView extends BasesView {
 			// 열이 둘 이상이면 카드가 혼자라도 끌 수 있다 — 그 제스처로 **다른 열에 놓기**를 한다.
 			// 감춘 열은 `groupId` 가 비어 있다(`hideColumnsFrom`) — `.hidden` 은 실물에서 늘 거짓이라 보지 않는다.
 			allowSingle: () => this.columns.filter((column) => column.groupId !== null).length > 1,
+		});
+
+		/*
+		 * 열 차례 — 열 머리를 끌면 **옵션 없이 바로** 바뀌고 저장된다(1.2 요구 17 · 팀 결정 5). 카드 차례가 토글 없이 늘 켜져
+		 * 있는 것과 같은 판단이다. 저장은 표의 그룹 수동 순서와 같은 키(`groupOrder` + `groupOrderEnabled`)라 레이아웃을 표로
+		 * 바꿔도 같은 차례가 산다. 되돌리기는 열 머리 우클릭의 "툴바 정렬 차례로 되돌리기"다.
+		 */
+		this.columnDrag = new OrderDrag({
+			containerEl: this.boardEl,
+			indicatorEl: this.columnIndicatorEl,
+			captureEl: this.rootEl,
+			axis: 'x',
+			slots: () => this.columnSlots(),
+			commit: (ids) => this.commitColumnOrder(ids),
 		});
 
 		this.registerDomEvent(this.rootEl, 'pointermove', (evt) => this.onPointerMove(evt));
@@ -293,6 +379,16 @@ export class PlusKanbanView extends BasesView {
 		syncNoticeEl(this.noticeEl, this.isLocked(plan) ? t(NOTICE_LOCKED) : null);
 		this.rootEl.toggleClass('is-locked', this.isLocked(plan));
 
+		// 끄는 중이면 그 폭을 지킨다 — 다른 갱신이 와도 손 밑의 경계가 튀지 않게(저장은 놓을 때).
+		if (!this.resize) this.applyColumnWidth(this.readColumnWidth());
+		// 제목 줄내림은 보드 전체에 한 번 건다 — 카드마다 읽지 않는다(성1).
+		const titleLines = this.getTitleLines();
+		this.rootEl.toggleClass('is-title-one', titleLines === 'one');
+		this.rootEl.toggleClass('is-title-all', titleLines === 'all');
+		const cardHeight = this.getCardHeight();
+		this.rootEl.toggleClass('is-card-compact', cardHeight === 'compact');
+		this.rootEl.toggleClass('is-card-large', cardHeight === 'large');
+
 		const columns = this.columnList(plan, groups);
 		const properties = this.cardProperties();
 		const context = this.cardContext();
@@ -300,6 +396,7 @@ export class PlusKanbanView extends BasesView {
 		columns.forEach((group, index) => this.renderColumn(this.getColumn(index), group, properties, context));
 		this.hideColumnsFrom(columns.length);
 		this.cardDrag.refresh();
+		this.columnDrag.refresh();
 	}
 
 	/**
@@ -356,7 +453,37 @@ export class PlusKanbanView extends BasesView {
 			columns.push(emptyColumn(id, null, id !== ''));
 		}
 
-		return columns;
+		return this.inManualOrder(columns);
+	}
+
+	/**
+	 * 끌어 정한 열 차례(1.2 요구 17)가 켜져 있으면 **빈 열까지** 그 차례로 세운다. 계획 층은 카드가 있는 그룹만 수동 순서로
+	 * 세우고, 빈 열은 위에서 원본 차례의 이웃 뒤에 끼우므로 그대로 두면 끌어 놓은 빈 열이 제자리로 돌아간다.
+	 * 저장된 차례에 없는 열(새로 생긴 값)은 뒤에 원래 차례대로 선다 — 표의 그룹 순서 3단과 같은 규칙이다.
+	 */
+	private inManualOrder(columns: PlanGroup[]): PlanGroup[] {
+		if (this.config.get(GROUP_ORDER_ENABLED_KEY) !== true) return columns;
+
+		const rank = new Map<string, number>();
+		readStringList(this.config, GROUP_ORDER_KEY).forEach((id, index) => {
+			if (!rank.has(id)) rank.set(id, index);
+		});
+		if (rank.size === 0) return columns;
+
+		const at = (column: PlanGroup): number => (column.id === null ? -1 : rank.get(column.id) ?? -1);
+
+		return columns
+			.map((column, index) => ({ column, index }))
+			.sort((a, b) => {
+				const ra = at(a.column);
+				const rb = at(b.column);
+				if (ra !== -1 && rb !== -1) return ra - rb;
+				if (ra !== -1) return -1;
+				if (rb !== -1) return 1;
+
+				return a.index - b.index;
+			})
+			.map((item) => item.column);
 	}
 
 	private renderColumn(
@@ -380,6 +507,7 @@ export class PlusKanbanView extends BasesView {
 		}
 
 		column.countEl.setText(String(group.total));
+		this.paintColumn(column, group.id);
 
 		/*
 		 * `+` 는 **항상 보인다**(B1). 표·타임라인이 호버로 감춘 것은 헤딩이 세로로 쌓여 줄줄이 늘어서기
@@ -441,9 +569,8 @@ export class PlusKanbanView extends BasesView {
 		card.el.setAttr('data-card', card.id ?? '');
 		card.titleEl.setText(file?.basename ?? '');
 
-		this.renderCheck(card, entry, context);
+		this.renderLead(card, entry, context);
 		this.renderPill(card, entry, context);
-		this.paintCard(card, entry, context);
 
 		const used = renderCardProps(this.cardProps, card.propsEl, card.propRows, entry, properties, {
 			namesShown: context.namesShown,
@@ -456,14 +583,39 @@ export class PlusKanbanView extends BasesView {
 		card.el.toggleClass('is-locked', !context.canMove);
 	}
 
-	/** 제목 앞 체크박스 — 달력과 같은 옵션·같은 글리프·같은 쓰기 경로다. */
-	private renderCheck(card: CardEl, entry: BasesEntry, context: CardContext): void {
-		if (!context.checkbox) {
+	/**
+	 * 제목 앞자리 — **달력과 같은 규칙**이다(칸반 기준 F 7번, 달력 `renderLead`). 그 노트의 값이 체크박스 형태면
+	 * 글리프로 서고 누르면 뒤집힌다. 그 밖이면 오른쪽 값 알약과 같은 알약이 서고 누르면 값 메뉴가 뜬다.
+	 * 형태는 **카드마다** 그 노트의 값으로 가린다 — 체크박스로 등록된 속성이라도 그 노트에 글·목록이 적혀 있으면
+	 * 알약이다(1.2 마스터 결정 D18). 값이 비면 등록 타입을 따른다.
+	 *
+	 * 1.1 칸반은 타입을 보지 않고 늘 글리프를 그려, 글 속성(`status: 진행중`)에서 누르면 값이 `true` 로
+	 * 덮였다(1.2 요구 14 · 교차 검토 1-1).
+	 */
+	private renderLead(card: CardEl, entry: BasesEntry, context: CardContext): void {
+		// 이 자리에 값 고르기가 열려 있고 같은 노트면 칸을 지킨다. 다른 노트가 왔으면 쓰지 않고 닫힌다(지적 2).
+		if (holdCardPick(card.leadPillEl, entry, context.lead)) {
 			card.checkEl.hide();
+			card.leadPillEl.hide();
 			return;
 		}
 
-		const raw = readEditableValue(entry, context.checkbox);
+		if (!context.lead) {
+			card.checkEl.hide();
+			card.leadPillEl.hide();
+			return;
+		}
+
+		const raw = readEditableValue(entry, context.lead);
+
+		if (!isCheckboxForm(this.app, entry, context.lead)) {
+			card.checkEl.hide();
+			fillPill(card.leadPillEl, raw);
+			return;
+		}
+
+		card.leadPillEl.hide();
+		// 속성이 없는 노트에는 기본으로 안 세운다 — 누르면 없던 키가 생긴다(달력 2차 11번 하위와 같은 판단).
 		if (raw === '' && !context.checkboxWhenMissing) {
 			card.checkEl.hide();
 			return;
@@ -476,30 +628,19 @@ export class PlusKanbanView extends BasesView {
 		card.checkEl.toggleClass('is-checked', checked);
 	}
 
-	/** 값 알약 — 제목 줄 **오른쪽 끝**이다(C2). 제목 뒤에 붙이면 카드마다 자리가 흔들린다. */
+	/**
+	 * 값 알약 — 제목 줄 **오른쪽 끝**이다(C2). 제목 뒤에 붙이면 카드마다 자리가 흔들린다.
+	 * 그 노트의 값이 체크박스 형태면 알약 대신 글리프가 선다 — 달력 칩과 같은 공용 함수다(1.2 확인 시트 마스터 요청).
+	 */
 	private renderPill(card: CardEl, entry: BasesEntry, context: CardContext): void {
-		if (!context.list) {
-			card.pillEl.hide();
-			return;
-		}
-
-		const text = readEditableValue(entry, context.list);
-
-		card.pillEl.show();
-		card.pillEl.setText(text === '' ? '—' : text);
+		renderCardPill(this.cardProps, card.pillEl, entry, context.list);
 	}
 
-	/** 카드 색 — 달력 칩 산식 그대로다(옅은 채움 + 왼쪽 3px 띠). 저장 키도 두 뷰가 같은 것을 쓴다. */
-	private paintCard(card: CardEl, entry: BasesEntry, context: CardContext): void {
-		const found = context.colorProperty
-			? barColorFor(entry, context.colorProperty, context.colorOrder, context.colors)
-			: null;
-		const color = found ?? context.defaultColor;
-
-		card.el.toggleClass('is-tinted', color !== null);
-		card.el.toggleClass('is-band', color !== null);
-		card.el.setCssProps({ '--bases-plus-kb-color': barColorCss(color) });
-	}
+	/*
+	 * 카드 색은 따로 칠하지 않는다 — **그 카드가 놓인 열의 색**을 따른다. 열이 `--bases-plus-kb-col-color` 를 갖고 카드는 CSS 가 그 값을 물려받아 바탕·테두리를 맞춘다.
+	 * 1.2 까지의 `Color by`(카드마다 값별 색)는 칸반에서 걷었다 — 쓰던 base 의 저장값(`colorBy`·`barColors`·`defaultColor`)은
+	 * 읽지도 쓰지도 않는다. 달력·타임라인의 같은 키는 그대로다.
+	 */
 
 	// ── 요소 풀 ─────────────────────────────────────────────────────────────────────
 
@@ -512,14 +653,29 @@ export class PlusKanbanView extends BasesView {
 	private createColumn(): ColumnEl {
 		const el = this.boardEl.createDiv({ cls: 'bases-plus-kb-column' });
 		const headEl = el.createDiv({ cls: 'bases-plus-kb-colhead' });
+		/*
+		 * 폭 손잡이는 **표 열 폭 손잡이와 같은 클래스**다 — 같은 성격은 같은 모습(두께·커서·활성색). 자리만 열 사이 틈의
+		 * 가운데로 옮긴다(styles.css `.bases-plus-kb-col-resizer`). 어느 열 경계를 끌어도 모든 열이 같이 변한다.
+		 */
+		const resizerEl = el.createDiv({ cls: 'bases-plus-th-resizer bases-plus-kb-col-resizer' });
 		// 열 머리의 자식은 **표 그룹 헤딩의 클래스를 그대로** 쓴다 — 클래스가 같으면 스타일 규칙이 하나다(A1).
 		const valueEl = headEl.createDiv({ cls: 'bases-plus-group-value' });
 		const countEl = headEl.createDiv({ cls: 'bases-plus-group-count' });
 		headEl.createDiv({ cls: 'bases-plus-kb-spacer' });
+		// 열 색 단추 — `+` 앞이다. 평소에는 머리에 손을 올릴 때 드러난다(칸반 기준 F — 열마다 서면 머리가 시끄럽다).
+		const paletteEl = headEl.createDiv({ cls: 'bases-plus-kb-palette clickable-icon' });
 		const addEl = headEl.createDiv({ cls: 'bases-plus-group-add clickable-icon' });
+		// 색 줄은 머리 **바로 아래**다 — "위에서 바로 설정". 고르면 접힌다.
+		const swatchesEl = el.createDiv({ cls: 'bases-plus-kb-swatches' });
 		const cardsEl = el.createDiv({ cls: 'bases-plus-kb-cards' });
 		const footEl = el.createDiv({ cls: 'bases-plus-kb-colfoot' });
 		const moreEl = footEl.createEl('button', { cls: 'bases-plus-group-more', attr: { type: 'button' } });
+
+		setIcon(paletteEl, 'lucide-palette');
+		paletteEl.setAttr('role', 'button');
+		paletteEl.setAttr('tabindex', '0');
+		setTooltip(paletteEl, t('Column color'), { delay: 1 });
+		swatchesEl.hide();
 
 		setIcon(addEl, 'lucide-plus');
 		addEl.setAttr('role', 'button');
@@ -529,6 +685,10 @@ export class PlusKanbanView extends BasesView {
 		const column: ColumnEl = {
 			el,
 			headEl,
+			resizerEl,
+			paletteEl,
+			swatchesEl,
+			swatchesFor: null,
 			valueEl,
 			countEl,
 			addEl,
@@ -552,6 +712,25 @@ export class PlusKanbanView extends BasesView {
 			evt.stopPropagation();
 			void this.addItem(column.groupId);
 		});
+		this.registerDomEvent(resizerEl, 'pointerdown', (evt) => this.onResizeStart(column, evt));
+		// 열 머리를 끌면 열 차례가 바뀐다(요구 17). `+` 위의 누름은 끌기가 아니다 — 끊지 않으면 `+` 를 누르다 3px 떨린 손이 열을 옮긴다.
+		this.registerDomEvent(headEl, 'pointerdown', (evt) => this.onHeadDown(column, evt));
+		this.registerDomEvent(addEl, 'pointerdown', (evt) => evt.stopPropagation());
+		this.registerDomEvent(paletteEl, 'pointerdown', (evt) => evt.stopPropagation());
+		this.registerDomEvent(paletteEl, 'click', (evt) => {
+			evt.preventDefault();
+			evt.stopPropagation();
+			this.toggleSwatches(column);
+		});
+		this.registerDomEvent(headEl, 'contextmenu', (evt) => this.onHeadMenu(evt));
+		// 두 번 누르면 기본 폭으로 — 표 열 폭 손잡이의 "되돌리기" 감각을 잇는다. 저장값을 지우는 것이 곧 되돌리기다.
+		this.registerDomEvent(resizerEl, 'dblclick', (evt) => {
+			evt.preventDefault();
+			evt.stopPropagation();
+			this.resetColumnWidth();
+		});
+		// 손잡이 위 클릭이 다른 데로 새지 않게 한다.
+		this.registerDomEvent(resizerEl, 'click', (evt) => evt.stopPropagation());
 		this.registerDomEvent(moreEl, 'click', (evt) => {
 			evt.preventDefault();
 			if (column.groupId !== null) this.expanded.add(column.groupId);
@@ -577,6 +756,11 @@ export class PlusKanbanView extends BasesView {
 				cls: 'bases-plus-cal-check-box',
 				attr: { type: 'button', 'aria-label': t('Toggle checkbox') },
 			}),
+			// 클래스는 달력의 제목 앞 알약 그대로다 — 오른쪽 알약과 클래스를 나눠 두어야 선택자가 둘을 가른다.
+			leadPillEl: headEl.createEl('button', {
+				cls: 'bases-plus-cal-lead-pill',
+				attr: { type: 'button', 'aria-label': t('Change value') },
+			}),
 			titleEl: headEl.createDiv({ cls: 'bases-plus-kb-card-title' }),
 			pillEl: headEl.createEl('button', {
 				cls: 'bases-plus-cal-item-pill',
@@ -590,6 +774,7 @@ export class PlusKanbanView extends BasesView {
 		};
 
 		card.checkEl.hide();
+		card.leadPillEl.hide();
 		card.pillEl.hide();
 		card.propsEl.hide();
 
@@ -600,26 +785,23 @@ export class PlusKanbanView extends BasesView {
 
 		// 카드 안 컨트롤에서 시작한 포인터는 거기서 끊는다 — 열기로도 이동으로도 새지 않는다(D4).
 		this.registerDomEvent(card.checkEl, 'pointerdown', (evt) => evt.stopPropagation());
+		this.registerDomEvent(card.leadPillEl, 'pointerdown', (evt) => evt.stopPropagation());
 		this.registerDomEvent(card.pillEl, 'pointerdown', (evt) => evt.stopPropagation());
 		this.registerDomEvent(card.checkEl, 'click', (evt) => {
 			evt.preventDefault();
 			evt.stopPropagation();
 			void this.toggleCheck(card);
 		});
-		this.registerDomEvent(card.pillEl, 'click', (evt) => {
-			const property = this.readProperty(LIST_KEY);
-			if (!card.entry || !property) return;
-
-			evt.preventDefault();
-			evt.stopPropagation();
-			this.openValueMenu(card.entry, property, evt);
-		});
+		// 제목 앞 알약과 오른쪽 알약은 **같은 길**이다 — 고른 속성만 다르다(달력 `pickPillValue`).
+		this.registerDomEvent(card.leadPillEl, 'click', (evt) => this.pickPillValue(card, CHECKBOX_KEY, evt));
+		this.registerDomEvent(card.pillEl, 'click', (evt) => this.pickPillValue(card, LIST_KEY, evt));
 
 		return card;
 	}
 
 	private hideColumnsFrom(index: number): void {
 		for (let i = index; i < this.columns.length; i++) {
+			this.hideCardsFrom(this.columns[i], 0);
 			this.columns[i].groupId = null;
 			this.columns[i].el.hide();
 		}
@@ -627,9 +809,12 @@ export class PlusKanbanView extends BasesView {
 
 	private hideCardsFrom(column: ColumnEl, index: number): void {
 		for (let i = index; i < column.cards.length; i++) {
-			column.cards[i].entry = null;
-			column.cards[i].id = null;
-			column.cards[i].el.hide();
+			const card = column.cards[i];
+			// 감추는 카드에 열린 값 고르기는 쓰지 않고 닫는다 — 그 노트가 다른 곳에서 바뀌어 열을 떠난 경우다(재검토 남은 것 2).
+			releaseCardPicks([card.pillEl, card.leadPillEl, ...card.propRows.map((row) => row.valueEl)]);
+			card.entry = null;
+			card.id = null;
+			card.el.hide();
 		}
 	}
 
@@ -643,6 +828,13 @@ export class PlusKanbanView extends BasesView {
 	}
 
 	private onPointerMove(evt: PointerEvent): void {
+		if (this.resize) {
+			this.moveResize(evt);
+			return;
+		}
+
+		if (this.moveColumnDrag(evt)) return;
+
 		/*
 		 * 버튼을 뗀 채 움직이면 누르던 카드는 잊는다. 문턱 전에는 캡처가 없어 뷰 밖에서 뗀 pointerup 이 여기 오지
 		 * 않는다 — 그대로 두면 다음에 빈자리를 누르고 끌 때 **그 옛 카드**가 끌려 나온다(마우스 pointerId 는 늘 같다).
@@ -689,6 +881,18 @@ export class PlusKanbanView extends BasesView {
 	private onPointerUp(evt: PointerEvent): void {
 		this.pending = null;
 
+		if (this.resize) {
+			this.endResize(evt);
+			return;
+		}
+
+		this.pendingColumn = null;
+		if (this.columnDrag.active) {
+			this.dragEndedAt = Date.now();
+			this.columnDrag.end(evt);
+			return;
+		}
+
 		const target = this.takeDropColumn();
 		if (target && this.cardDrag.active) {
 			const id = this.draggingId();
@@ -704,6 +908,9 @@ export class PlusKanbanView extends BasesView {
 	}
 
 	private cancelDrag(): void {
+		this.cancelResize();
+		this.pendingColumn = null;
+		this.columnDrag.cancel();
 		this.pending = null;
 		this.takeDropColumn();
 		this.cardDrag.cancel();
@@ -840,6 +1047,237 @@ export class PlusKanbanView extends BasesView {
 		return plan.groups.every((group) => !planGroupSeed(this.config, property, group.id, this.homeOf(group.id)).canPlace);
 	}
 
+	// ── 열 차례 (1.2 요구 17) ───────────────────────────────────────────────────────
+
+	/** 열 머리를 눌렀다 — 아직 끌기가 아니다. 3px 을 넘겨야 시작한다(카드와 같은 문턱 · D4). */
+	private onHeadDown(column: ColumnEl, evt: PointerEvent): void {
+		if (evt.button !== 0 || column.groupId === null || this.columnSlots().length < 2) return;
+
+		this.pendingColumn = { id: column.groupId, pointerId: evt.pointerId, el: column.headEl, x: evt.clientX, y: evt.clientY };
+	}
+
+	/** @returns 열 끌기가 이 움직임을 가져갔으면 true — 카드 끌기 판정으로 넘기지 않는다. */
+	private moveColumnDrag(evt: PointerEvent): boolean {
+		// 버튼을 뗀 채 움직이면 누르던 머리는 잊는다(카드의 `pending` 과 같은 이유).
+		if (this.pendingColumn && (evt.buttons & 1) === 0) this.pendingColumn = null;
+
+		const pending = this.pendingColumn;
+		if (pending && pending.pointerId === evt.pointerId && !this.columnDrag.active) {
+			const moved = Math.abs(evt.clientX - pending.x) + Math.abs(evt.clientY - pending.y);
+			if (moved < DRAG_THRESHOLD) return true;
+
+			this.pendingColumn = null;
+			this.columnDrag.start(pending.id, pending.el, evt);
+		}
+
+		if (!this.columnDrag.active) return false;
+
+		this.columnDrag.move(evt);
+		return true;
+	}
+
+	/** 지금 선 열들 — 왼쪽에서 오른쪽. 감춘 열은 `groupId` 가 비어 있다(`hideColumnsFrom`). */
+	private columnSlots(): OrderSlot[] {
+		return this.columns
+			.filter((column) => column.groupId !== null)
+			.map((column) => ({ el: column.el, id: column.groupId as string }));
+	}
+
+	/** 놓을 때 한 번 — 보이는 열 전부의 차례를 저장하고 수동 차례를 켠다. 빈 열도 그 자리를 지킨다. */
+	private commitColumnOrder(ids: string[]): void {
+		this.config.set(GROUP_ORDER_KEY, ids);
+		this.config.set(GROUP_ORDER_ENABLED_KEY, true);
+		this.onDataUpdated();
+	}
+
+	/** 열 머리 우클릭 — 끌어 정한 차례를 버리고 툴바 `Group by` 방향의 차례로 돌아간다(팀 결정 5). */
+	private onHeadMenu(evt: MouseEvent): void {
+		evt.preventDefault();
+		const manual = this.config.get(GROUP_ORDER_ENABLED_KEY) === true;
+		const menu = new Menu();
+
+		menu.addItem((item) =>
+			item
+				.setTitle(t('Reset to toolbar order'))
+				.setIcon('lucide-rotate-ccw')
+				// 끌어 정한 차례가 없으면 되돌릴 것이 없다 — 항목은 두고 흐리게(어디서 되돌리는지가 늘 보인다).
+				.setDisabled(!manual)
+				.onClick(() => this.resetColumnOrder())
+		);
+		menu.showAtMouseEvent(evt);
+	}
+
+	private resetColumnOrder(): void {
+		this.config.set(GROUP_ORDER_ENABLED_KEY, false);
+		this.config.set(GROUP_ORDER_KEY, null);
+		this.onDataUpdated();
+	}
+
+	// ── 열 색 (1.2 요구 15·20) ──────────────────────────────────────────────────────
+
+	/**
+	 * 색 줄 — "색 없음" 하나 + **막대 색 대화상자와 같은 고르기**(팔레트 아홉 + 직접 고르기, barColors `renderPaletteSwatches`·
+	 * `renderCustomSwatch`)다. 타임라인·달력·칸반의 색 고르기가 한 모양이고, 직접 고른 색은
+	 * hex 로 저장된다(막대 색과 같은 형태 · 밝기는 보정하지 않는다 — 1.1 팀 기본값).
+	 *
+	 * 펼칠 때 한 번 세운다 — 열려 있는 동안 다시 그리기가 와도 다시 세우지 않는다. 직접 고르기 창(운영체제 색 대화상자)이 떠 있는
+	 * 동안 그 입력을 갈아 끼우면 고른 색이 사라진다.
+	 */
+	private buildSwatches(column: ColumnEl, current: BarColor | null): void {
+		const pick = (color: BarColor | null): void => this.setColumnColor(column.groupId, color);
+		const stripEl = column.swatchesEl;
+
+		stripEl.empty();
+		const noneEl = renderSwatch(stripEl, t('No color'), '', current === null);
+		noneEl.addClass('is-none');
+		noneEl.setAttr('data-slot', 'none');
+		noneEl.addEventListener('click', () => pick(null));
+		renderPaletteSwatches(stripEl, current, pick);
+		/*
+		 * 직접 고르기는 **둘째 줄**에 이름과 함께 선다. 열 폭(기본 216px)에 "색 없음 + 아홉" 이 한 줄로 차서, 같은 줄에 두면 직접 고르기
+		 * 칸만 홀로 줄을 넘었다 — 아직 고른 색이 없으면 검정 씨앗 값이라 "열한째 색 = 검정" 으로 읽혔다(프리뷰 캡처).
+		 */
+		const customRowEl = stripEl.createDiv({ cls: 'bases-plus-kb-swatch-custom' });
+		customRowEl.createSpan({ cls: 'bases-plus-kb-swatch-custom-label', text: t('Custom color') });
+		renderCustomSwatch(customRowEl, current, pick);
+	}
+
+	private toggleSwatches(column: ColumnEl): void {
+		if (column.groupId === null) return;
+
+		this.swatchingColumn = this.swatchingColumn === column.groupId ? null : column.groupId;
+		this.onDataUpdated();
+	}
+
+	/** 그 열의 색 — 열 배경(옅게)·색 단추 표시·색 줄의 골라 둔 칸. 색 줄은 펼친 열에서만 보인다. */
+	private paintColumn(column: ColumnEl, groupId: string | null): void {
+		const color = groupId === null ? null : this.readColumnColors().get(groupId) ?? null;
+
+		column.el.toggleClass('is-colored', color !== null);
+		column.el.setCssProps({ '--bases-plus-kb-col-color': barColorCss(color) });
+
+		const open = groupId !== null && this.swatchingColumn === groupId;
+		column.el.toggleClass('is-swatching', open);
+		if (open) {
+			// 펼칠 때만 세운다 — 열린 동안의 다시 그리기는 줄을 건드리지 않는다(`buildSwatches` 주석).
+			if (column.swatchesFor !== groupId) this.buildSwatches(column, color);
+			column.swatchesFor = groupId;
+			column.swatchesEl.show();
+		} else {
+			column.swatchesFor = null;
+			column.swatchesEl.hide();
+		}
+	}
+
+	/** 고르면 그 자리에서 저장하고 색 줄을 접는다 — 확인 버튼이 있는 화면은 이 플러그인에 없다(색표 대화상자와 같다). */
+	private setColumnColor(groupId: string | null, color: BarColor | null): void {
+		if (groupId === null) return;
+
+		const colors = this.readColumnColors();
+		if (color === null) colors.delete(groupId);
+		else colors.set(groupId, color);
+
+		const record: Record<string, number | string> = {};
+		colors.forEach((color, id) => {
+			record[id] = color;
+		});
+
+		this.swatchingColumn = null;
+		this.config.set(COLUMN_COLORS_KEY, Object.keys(record).length > 0 ? record : null);
+		this.onDataUpdated();
+	}
+
+	/** 손으로 고친 `.base` 에서 오므로 관대하게 읽는다 — 색 하나는 색표와 같은 규칙(`readBarColor`)이다. */
+	private readColumnColors(): Map<string, number | string> {
+		const stored: unknown = this.config.get(COLUMN_COLORS_KEY);
+		const out = new Map<string, number | string>();
+		if (!stored || typeof stored !== 'object') return out;
+
+		const record = stored as Record<string, unknown>;
+		for (const id of Object.keys(record)) {
+			const color = readBarColor(record[id]);
+			if (color !== null) out.set(id, color);
+		}
+
+		return out;
+	}
+
+	// ── 열 폭 (1.2 요구 13) ─────────────────────────────────────────────────────────
+
+	/**
+	 * 폭 손잡이를 눌렀다. 캡처는 **뷰 루트**가 쥔다 — 끄는 동안 다른 갱신이 와서 열을 다시 그려도 캡처가 풀리지 않게
+	 * (카드 끌기와 같은 이유, 디자인 D4). 기준 폭은 지금 그려진 열의 실제 폭이다(뷰가 열보다 좁아 줄어든 경우까지).
+	 */
+	private onResizeStart(column: ColumnEl, evt: PointerEvent): void {
+		if (evt.button !== 0) return;
+
+		// 열 끌기·카드 끌기로 새지 않게 한다 — 손잡이는 열 안에 있다.
+		evt.preventDefault();
+		evt.stopPropagation();
+
+		const box = boxOf(column.el);
+		const startWidth = box && box.right > box.left ? Math.round(box.right - box.left) : this.readColumnWidth() ?? MIN_COLUMN_WIDTH;
+
+		this.resize = { pointerId: evt.pointerId, handleEl: column.resizerEl, startX: evt.clientX, startWidth, width: startWidth };
+		column.resizerEl.addClass('is-active');
+		setCapture(this.rootEl, evt.pointerId);
+	}
+
+	private moveResize(evt: PointerEvent): void {
+		const resize = this.resize;
+		if (!resize || resize.pointerId !== evt.pointerId) return;
+
+		evt.preventDefault();
+		resize.width = clampColumnWidth(resize.startWidth + evt.clientX - resize.startX);
+		this.applyColumnWidth(resize.width);
+	}
+
+	/** 놓았다 — 폭이 바뀌었을 때만 한 번 저장한다. */
+	private endResize(evt: PointerEvent): void {
+		const resize = this.resize;
+		if (!resize || resize.pointerId !== evt.pointerId) return;
+
+		this.finishResize();
+		if (resize.width !== resize.startWidth) this.config.set(COLUMN_WIDTH_KEY, resize.width);
+	}
+
+	/** 끊긴 포인터·언로드 — 저장하지 않고 저장된 폭으로 되돌린다. */
+	private cancelResize(): void {
+		if (!this.resize) return;
+
+		this.finishResize();
+		this.applyColumnWidth(this.readColumnWidth());
+	}
+
+	private finishResize(): void {
+		const resize = this.resize;
+		if (!resize) return;
+
+		// 먼저 비운다 — 캡처를 놓으면 `lostpointercapture` 가 곧바로 `cancelDrag` 를 부른다.
+		this.resize = null;
+		resize.handleEl.removeClass('is-active');
+		releaseCapture(this.rootEl, resize.pointerId);
+	}
+
+	private resetColumnWidth(): void {
+		this.applyColumnWidth(null);
+		// 저장값이 없으면 쓰지 않는다 — `config.set` 만으로 `.base`(임베드면 호스트 노트)가 다시 쓰일 수 있다.
+		if (this.config.get(COLUMN_WIDTH_KEY) === undefined || this.config.get(COLUMN_WIDTH_KEY) === null) return;
+
+		this.config.set(COLUMN_WIDTH_KEY, null);
+	}
+
+	/** 폭은 뷰 루트의 변수 하나다 — 열마다 넣지 않는다. 비우면 CSS 기본이 산다(`setCssProps` — 커스텀 속성). */
+	private applyColumnWidth(width: number | null): void {
+		this.rootEl.setCssProps({ '--bases-plus-kb-col-width': width === null ? '' : `${width}px` });
+	}
+
+	private readColumnWidth(): number | null {
+		const stored = Number(this.config.get(COLUMN_WIDTH_KEY));
+
+		return Number.isFinite(stored) && stored > 0 ? clampColumnWidth(stored) : null;
+	}
+
 	// ── 카드 조작 ───────────────────────────────────────────────────────────────────
 
 	private onCardClick(card: CardEl, evt: MouseEvent): void {
@@ -866,10 +1304,25 @@ export class PlusKanbanView extends BasesView {
 	private async toggleCheck(card: CardEl): Promise<void> {
 		const property = this.readProperty(CHECKBOX_KEY);
 		const file = card.entry?.file;
-		if (!property || !card.entry || !file) return;
+		// 체크박스 형태가 아닌 값은 뒤집지 않는다 — 글리프가 서지 않는 자리지만 쓰는 길에서 한 번 더 막는다(D18).
+		if (!property || !card.entry || !file || !isCheckboxForm(this.app, card.entry, property)) return;
 
 		await toggleCheckbox(this.app, file, property, readEditableValue(card.entry, property) === 'true');
 		this.onDataUpdated();
+	}
+
+	/**
+	 * 알약을 눌렀을 때 — 그 속성의 값 메뉴를 연다. 제목 앞 알약과 오른쪽 알약이 같은 길을 쓴다.
+	 * 노트 속성이 아니면(file.*·formula.*) 고칠 것이 없다 — 누름을 끊지 않아 카드 누름(열기)으로 간다. 카드 속성 줄의
+	 * 고칠 수 없는 값과 같은 거동이다(교차 검토 지적 2).
+	 */
+	private pickPillValue(card: CardEl, key: string, evt: MouseEvent): void {
+		const property = this.readProperty(key);
+		if (!card.entry || !isEditableProperty(property)) return;
+
+		evt.preventDefault();
+		evt.stopPropagation();
+		this.openValueMenu(card.entry, property, key === LIST_KEY ? card.pillEl : card.leadPillEl, true);
 	}
 
 	/**
@@ -892,15 +1345,16 @@ export class PlusKanbanView extends BasesView {
 		}
 	}
 
-	/** 목록형 값 고르기 — 달력 칩과 **같은 메뉴**다(그 base 에 실제로 있는 값이 후보다). */
-	private openValueMenu(entry: BasesEntry, property: BasesPropertyId, evt: MouseEvent): void {
-		// 메뉴는 **칸반 카드와 같은 모듈**이다 — 같은 값 후보를 두 화면이 다르게 내지 않는다.
-		openCardValueMenu({
+	/** 값 고르기 — 달력 칩과 **같은 길**이다(맨 위가 새 값 칸, 아래가 그 base 에 실제로 있는 값). */
+	private openValueMenu(entry: BasesEntry, property: BasesPropertyId, el: HTMLElement, replace: boolean): void {
+		// **달력 칩과 같은 모듈**이다 — 같은 값 후보를 두 화면이 다르게 내지 않는다.
+		pickCardValue({
 			app: this.app,
 			entries: this.data?.data ?? [],
 			entry,
 			property,
-			evt,
+			el,
+			replace,
 			onDone: () => this.onDataUpdated(),
 		});
 	}
@@ -915,19 +1369,10 @@ export class PlusKanbanView extends BasesView {
 	// ── 설정 읽기 ───────────────────────────────────────────────────────────────────
 
 	private cardContext(): CardContext {
-		const colorProperty = this.readProperty(COLOR_BY_KEY);
-		const order = colorProperty
-			? collectValues(this.data?.data ?? [], colorProperty, Array.from(readBarColors(this.config).keys()))
-			: [];
-
 		return {
-			checkbox: this.readProperty(CHECKBOX_KEY),
+			lead: this.readProperty(CHECKBOX_KEY),
 			checkboxWhenMissing: this.config.get(CHECKBOX_MISSING_KEY) === true,
 			list: this.readProperty(LIST_KEY),
-			colorProperty,
-			colorOrder: order,
-			colors: colorProperty ? resolveBarColors(order, readBarColors(this.config)) : new Map<string, BarColor>(),
-			defaultColor: readDefaultColor(this.config),
 			namesShown: this.config.get(PROPERTY_DISPLAY_KEY) !== 'values',
 			showEmpty: this.config.get(SHOW_EMPTY_KEY) === true,
 			canMove: this.canMoveCards(),
@@ -944,7 +1389,7 @@ export class PlusKanbanView extends BasesView {
 		if (!grouped.some((group) => group.key != null)) return [];
 
 		return grouped.map((group) => ({
-			key: (group.key ?? null) as Value | null,
+			key: group.key ?? null,
 			hasKey: hasGroupKey(group),
 			entries: group.entries,
 		}));
@@ -962,6 +1407,20 @@ export class PlusKanbanView extends BasesView {
 
 	private getOpenMode(): OpenMode {
 		return resolveOpenMode(this.config.get(OPEN_MODE_KEY));
+	}
+
+	/** 손으로 고친 `.base` 의 모르는 값은 기본(보통)으로 읽는다. */
+	private getCardHeight(): CardHeight {
+		const stored = this.config.get(CARD_HEIGHT_KEY);
+
+		return stored === 'compact' || stored === 'medium' || stored === 'large' ? stored : DEFAULT_CARD_HEIGHT;
+	}
+
+	/** 손으로 고친 `.base` 의 모르는 값은 기본(두 줄)으로 읽는다. */
+	private getTitleLines(): TitleLines {
+		const stored = this.config.get(TITLE_LINES_KEY);
+
+		return stored === 'one' || stored === 'two' || stored === 'all' ? stored : DEFAULT_TITLE_LINES;
 	}
 
 	private readProperty(key: string): BasesPropertyId | null {
@@ -1016,13 +1475,11 @@ function emptyColumn(id: string, key: Value | null, hasKey: boolean): PlanGroup 
 
 /** 카드 한 장이 알아야 할 설정. 카드마다 config 를 읽으면 같은 답을 수백 번 구한다(성1). */
 interface CardContext {
-	checkbox: BasesPropertyId | null;
+	/** 제목 앞자리에 세울 속성. 그 노트의 값이 체크박스 형태면 글리프, 그 밖이면 작은 알약이다(달력과 같다 · D18). */
+	lead: BasesPropertyId | null;
+	/** 속성이 **없는 노트**에도 체크박스를 세울지. 알약 자리에는 걸리지 않는다. */
 	checkboxWhenMissing: boolean;
 	list: BasesPropertyId | null;
-	colorProperty: BasesPropertyId | null;
-	colorOrder: string[];
-	colors: Map<string, BarColor>;
-	defaultColor: BarColor | null;
 	namesShown: boolean;
 	showEmpty: boolean;
 	/** 카드를 끌 수 있는가 — 잠긴 화면에서는 커서가 기본 화살표다(D3). */
@@ -1050,11 +1507,32 @@ function boxOf(el: HTMLElement): Box | null {
 	return typeof measurable.getBoundingClientRect === 'function' ? measurable.getBoundingClientRect() : null;
 }
 
+function clampColumnWidth(width: number): number {
+	return Math.min(MAX_COLUMN_WIDTH, Math.max(MIN_COLUMN_WIDTH, Math.round(width)));
+}
+
+function setCapture(el: HTMLElement, pointerId: number): void {
+	const target = el as { setPointerCapture?(id: number): void };
+	if (typeof target.setPointerCapture === 'function') target.setPointerCapture(pointerId);
+}
+
+function releaseCapture(el: HTMLElement, pointerId: number): void {
+	const target = el as { releasePointerCapture?(id: number): void };
+	if (typeof target.releasePointerCapture === 'function') target.releasePointerCapture(pointerId);
+}
+
+/** 알약 하나를 채운다 — 제목 앞자리와 오른쪽이 **같은 글자 규칙**을 쓴다(빈 값은 `—`). 달력 `fillPill` 과 같다. */
+function fillPill(el: HTMLElement, text: string): void {
+	el.show();
+	el.setText(text === '' ? '—' : text);
+}
+
 /**
  * 뷰 옵션 — 달력과 겹치는 것은 **이름·종류·기본값·거동이 모두 같다**(디자인 F).
- * 같은 일을 하는 옵션이 뷰마다 다른 이름을 갖지 않는다.
+ * 같은 일을 하는 옵션이 뷰마다 다른 이름을 갖지 않는다. 1.2 요구 29 로 달력과 **같은 묶음 이름**에 나눠 담았다
+ * (`OPTION_GROUPS`, 팀 결정 7 — 키·종류·기본값은 그대로). 코어는 묶음을 접은 채 세우므로 묶지 않는 칸은 둘뿐이다.
  */
-export function kanbanViewOptions(config?: BasesViewConfig): BasesAllOptions[] {
+export function kanbanViewOptions(app: App, config?: BasesViewConfig): BasesAllOptions[] {
 	return [
 		{
 			type: 'dropdown',
@@ -1064,57 +1542,87 @@ export function kanbanViewOptions(config?: BasesViewConfig): BasesAllOptions[] {
 			default: DEFAULT_OPEN_MODE,
 			options: openModeChoices(),
 		},
-		{
-			type: 'dropdown',
-			key: CARD_LIMIT_KEY,
-			displayName: t('Card limit'),
-			default: DEFAULT_CARD_LIMIT,
-			options: translateChoices(CARD_LIMIT_CHOICES),
-		},
-		{
-			type: 'text',
-			key: CARDS_PER_COLUMN_KEY,
-			displayName: t('Cards per column'),
-			placeholder: String(DEFAULT_CARDS_PER_COLUMN),
-			shouldHide: () => config?.get(CARD_LIMIT_KEY) === 'all',
-		},
-		{ type: 'property', key: COLOR_BY_KEY, displayName: t('Color by') },
-		{
-			type: 'dropdown',
-			key: PROPERTY_DISPLAY_KEY,
-			displayName: t('Properties in item'),
-			default: 'names',
-			options: translateChoices({ names: 'Name and value', values: 'Values only' }),
-		},
-		{ type: 'toggle', key: SHOW_EMPTY_KEY, displayName: t('Show empty properties'), default: false },
-		{ type: 'property', key: CHECKBOX_KEY, displayName: t('Before title') },
-		{
-			type: 'toggle',
-			key: CHECKBOX_MISSING_KEY,
-			displayName: t('Checkbox on notes without it'),
-			default: false,
-			shouldHide: () => !config?.get(CHECKBOX_KEY),
-		},
-		{ type: 'property', key: LIST_KEY, displayName: t('Editable property') },
 		// 그룹에 넣는 방법 — 카드를 다른 열로 끌기와 열 `+` 가 읽는다. 정의는 groupSeed 한 곳이다.
 		// 그룹 기준에 쓸 수 있으면(노트 속성·태그·폴더) 감춘다 — 그 기준이 먼저라 이 옵션을 읽지 않는다.
+		// 보일 때는 이것 없이 카드를 못 옮기는 보드라 묶지 않고 위에 둔다(접힌 묶음 안에 두면 안내가 가리키는 칸이 안 보인다).
 		...groupSeedOptions(config),
-	] as BasesAllOptions[];
+		optionGroup(OPTION_GROUPS.display, [
+			{
+				type: 'dropdown',
+				key: CARD_LIMIT_KEY,
+				displayName: t('Card limit'),
+				default: DEFAULT_CARD_LIMIT,
+				options: translateChoices(CARD_LIMIT_CHOICES),
+			},
+			{
+				type: 'text',
+				key: CARDS_PER_COLUMN_KEY,
+				displayName: t('Cards per column'),
+				placeholder: String(DEFAULT_CARDS_PER_COLUMN),
+				shouldHide: () => config?.get(CARD_LIMIT_KEY) === 'all',
+			},
+		]),
+		optionGroup(OPTION_GROUPS.items, [
+			// `Color by` 는 칸반에 없다 — 카드 색은 열 색을 따른다. 열 색은 열 머리 색 단추가 정한다.
+			// 제목 줄내림 — 제목이 속성 목록보다 먼저 서듯 옵션도 그 앞이다(1.2 요구 18). 달력 `Wrap item text` 와 같은 자리다.
+			{
+				type: 'dropdown',
+				key: TITLE_LINES_KEY,
+				displayName: t('Title lines'),
+				default: DEFAULT_TITLE_LINES,
+				options: translateChoices(TITLE_LINES_CHOICES),
+			},
+			// 카드 높이 — 카드 하나의 모습이라 항목 묶음, 제목 줄 바로 뒤다.
+			{
+				type: 'dropdown',
+				key: CARD_HEIGHT_KEY,
+				displayName: t('Card height'),
+				default: DEFAULT_CARD_HEIGHT,
+				options: translateChoices(CARD_HEIGHT_CHOICES),
+			},
+			{
+				type: 'dropdown',
+				key: PROPERTY_DISPLAY_KEY,
+				displayName: t('Properties in item'),
+				default: 'names',
+				options: translateChoices({ names: 'Name and value', values: 'Values only' }),
+			},
+			{ type: 'toggle', key: SHOW_EMPTY_KEY, displayName: t('Show empty properties'), default: false },
+		]),
+		optionGroup(OPTION_GROUPS.editing, [
+			/*
+			 * 타입 필터는 없다 — 체크박스면 글리프, 그 밖이면 알약으로 서는 자리다(달력과 같다). 다만 **노트 속성만** 고르게 한다
+			 * (1.2 마스터 결정 D21) — 알약은 그 자리에서 값을 고쳐 쓰는데 파일 속성·수식에는 쓸 자리가 없다. 이미 골라 둔 것은
+			 * 코어가 물음표 아이콘으로 그대로 보이고, 우리 쪽은 메뉴를 열지 않고 아무것도 쓰지 않는다(`pickPillValue`).
+			 */
+			{ type: 'property', key: CHECKBOX_KEY, displayName: t('Before title'), filter: isEditableProperty },
+			{
+				type: 'toggle',
+				key: CHECKBOX_MISSING_KEY,
+				displayName: t('Checkbox on notes without it'),
+				default: false,
+				// 체크박스일 때만 뜻이 있는 옵션이다 — 알약 자리에서는 값이 없으면 `—` 가 선다(달력과 같은 조건).
+				shouldHide: () => !isCheckboxProperty(app, readConfigProperty(config, CHECKBOX_KEY)),
+			},
+			// 값 알약도 같다 — 노트 속성만(D21).
+			{ type: 'property', key: LIST_KEY, displayName: t('Editable property'), filter: isEditableProperty },
+		]),
+	];
 }
 
-export function createPlusKanbanRegistration(): BasesViewRegistration {
+export function createPlusKanbanRegistration(app: App): BasesViewRegistration {
 	return {
 		name: t('Plus kanban'),
 		// 코어가 열·보드에 쓰는 그 글리프다.
 		icon: 'columns-3',
 		factory: (controller, containerEl) => new PlusKanbanView(controller, containerEl),
-		options: (config: BasesViewConfig) => kanbanViewOptions(config),
+		options: (config: BasesViewConfig) => kanbanViewOptions(app, config),
 	};
 }
 
 /** @returns Bases 코어 플러그인이 꺼져 있으면 false. */
 export function registerPlusKanbanView(plugin: Plugin): boolean {
-	return plugin.registerBasesView(PLUS_KANBAN_VIEW_TYPE, createPlusKanbanRegistration());
+	return plugin.registerBasesView(PLUS_KANBAN_VIEW_TYPE, createPlusKanbanRegistration(plugin.app));
 }
 
-export { CARD_LIMIT_KEY, CARDS_PER_COLUMN_KEY };
+export { CARD_HEIGHT_KEY, CARD_LIMIT_KEY, CARDS_PER_COLUMN_KEY, COLUMN_COLORS_KEY, COLUMN_WIDTH_KEY, TITLE_LINES_KEY };

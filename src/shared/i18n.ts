@@ -52,6 +52,9 @@ const KO: Record<string, string> = {
 	'Top rows per group': '그룹마다 위에서 몇 행',
 	'Pages per group': '그룹마다 페이지',
 	'Show all ({{count}})': '모두 표시하기 ({{count}})',
+	// 머리줄의 그룹 모두 접기·펼치기(1.2 요구 1 · 3차에 바닥줄에서 옮김) — 코어 파일 탐색기 단추의 말(1.15.1 i18n/ko.txt 1178–1179행).
+	'Collapse all': '모두 접기',
+	'Expand all': '모두 펼치기',
 	'Set value order...': '값 순서 정하기...',
 	'Manual order is paused while a sort is active. Clear the sort to reorder rows.':
 		'정렬이 켜져 있는 동안에는 수동 순서가 멈춥니다. 순서를 바꾸려면 정렬을 지우세요.',
@@ -85,13 +88,17 @@ const KO: Record<string, string> = {
 	'Start date': '시작 날짜',
 	'End date': '종료 날짜',
 	'Color by': '색 기준',
-	'Bar label': '막대 글자',
+	// 막대 글자 고르기 칸 셋(1.2 요구 34) — 예전 글자 칸은 값이 걸려 있을 때만 보인다.
+	'Bar label {{n}}': '막대 글자 {{n}}',
+	'Bar label (old text field)': '막대 글자 (예전 글자 칸)',
 	'Zoom out': '축소',
 	'Zoom in': '확대',
 	'Zoom level': '배율',
 	Today: '오늘',
 	'Bar colors': '막대 색',
-	'Show outlinks': '연관 파일 표시',
+	// 코어 한국어 사전의 말이다(설치본 1.15.1 i18n/ko.txt — "나가는 링크"·"백링크"). 백링크가 생겨 "연관 파일" 로는 둘이 안 갈린다.
+	'Show outlinks': '나가는 링크 표시',
+	'Show backlinks': '백링크 표시',
 	'New item': '항목 추가',
 
 	// ── 그룹 더하기 ─────────────────────────────────────────────────────────────
@@ -150,15 +157,49 @@ const KO: Record<string, string> = {
 	'New item on this day': '이 날짜에 항목 추가',
 	'Toggle checkbox': '체크박스 켜기/끄기',
 	'Change value': '값 바꾸기',
+	// 1.2 달력 — 태스크 칩의 노트 이름(요구 28)·지난 미완료 태스크 목록(요구 30).
+	'Note name on tasks': '태스크에 노트 이름',
+	'Overdue tasks': '지난 미완료 태스크',
+	'Overdue tasks ({{count}})': '지난 미완료 태스크 ({{count}})',
+	'No overdue tasks.': '지난 미완료 태스크가 없습니다.',
 	'Choose a start date property to draw the calendar.': '달력을 그리려면 시작 날짜 속성을 정하세요.',
 	'This calendar is taller than the embed. Set a height on the embed or use week view.':
 		'달력이 임베드보다 높습니다. 임베드에 높이를 주거나 주 보기를 쓰세요.',
+
+	// ── 뷰 옵션 묶음 (다섯 뷰 공용, 1.2 요구 29) ───────────────────────────────
+	// 코어 한국어 사전의 말이다(설치본 1.15.1 i18n — `plugins.bases.label-display` "표시", `interface.menu.edit` "편집",
+	// `plugins.bases.command-add-item` 의 "항목", `plugins.outgoing-links.label-links` "링크"). 진행중 묶음은 위 'In progress' 를 그대로 쓴다.
+	Display: '표시',
+	Items: '항목',
+	Editing: '편집',
+	Tasks: '태스크',
+	// 코어 사전에 없는 말이다 — 묶음 안 칸 이름(수동 순서, Y 범위)에서 왔다. "축" 은 붙여 쓰는 말이라 X 창처럼 띄우지 않는다.
+	Order: '순서',
+	'Y axis': 'Y축',
+	Links: '링크',
 
 	// ── 칸반 ────────────────────────────────────────────────────────────────────
 	'Card limit': '카드 제한',
 	'Top cards per column': '열마다 위에서 몇 장',
 	'Pages per column': '열마다 페이지',
 	'Cards per column': '열당 카드 수',
+	// 카드 제목 줄내림(1.2 요구 18)
+	'Title lines': '제목 줄',
+	'One line': '한 줄',
+	'Two lines': '두 줄',
+	'Full title': '전부',
+	// 카드 높이
+	'Card height': '카드 높이',
+	Compact: '좁게',
+	Medium: '보통',
+	Large: '넓게',
+	// 열 머리 우클릭 — 끌어 정한 열 차례를 버린다(1.2 요구 17). "툴바" 는 코어가 쓰는 말이 아니라 마스터의 말이다(요구 정리 팀 결정 5).
+	'Reset to toolbar order': '툴바 정렬 차례로 되돌리기',
+	// 열 머리의 색 단추와 색 줄(1.2 요구 15·20)
+	'Column color': '열 색',
+	'No color': '색 없음',
+	// 값 고르기에서 칸을 비웠을 때의 첫 줄 — 고르면 아무것도 쓰지 않는다
+	'Leave as is': '그대로 두기',
 	'Kanban needs a group. Choose Group by in the toolbar.':
 		'칸반은 그룹이 있어야 합니다. 툴바에서 그룹 기준을 정하세요.',
 	'Set a group target property to move cards.':
@@ -217,8 +258,8 @@ const KO: Record<string, string> = {
 	'Used by views that have no number of their own. Views with a number keep it.':
 		'자기 값이 없는 뷰가 이 값을 씁니다. 값이 있는 뷰는 그대로 둡니다.',
 	'Calendar tasks': '달력 태스크',
-	'The calendar reads dates written with the Tasks emoji syntax: a done task uses its ✅ date, a cancelled task its ❌ date, and everything else the 📅 due date. Dates written as Dataview inline fields (due::) only show up when the Tasks plugin is installed.':
-		'달력은 Tasks 이모지 문법으로 적은 날짜를 읽습니다. 완료한 일은 ✅ 날짜, 취소한 일은 ❌ 날짜, 나머지는 📅 기한 칸에 섭니다. Dataview 인라인 필드(due::)로 적은 날짜는 Tasks 플러그인이 설치돼 있을 때만 나옵니다.',
+	'The calendar reads dates written with the Tasks emoji syntax: a done task uses its ✅ date, a cancelled task its ❌ date, and everything else the 📅 due date; an open task that also has a 🛫 start date spans from its start to its due date. Dates written as Dataview inline fields (due::) only show up when the Tasks plugin is installed.':
+		'달력은 Tasks 이모지 문법으로 적은 날짜를 읽습니다. 완료한 일은 ✅ 날짜, 취소한 일은 ❌ 날짜, 나머지는 📅 기한 칸에 섭니다. 끝나지 않은 일에 🛫 시작 날짜도 있으면 시작부터 기한까지 막대로 섭니다. Dataview 인라인 필드(due::)로 적은 날짜는 Tasks 플러그인이 설치돼 있을 때만 나옵니다.',
 };
 
 DICTIONARIES.ko = KO;

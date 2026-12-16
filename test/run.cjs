@@ -1,4 +1,9 @@
 'use strict';
+/*
+ * 노드 검사 — 빌드한 번들(main.js)을 스텁(obsidian-stub.cjs) 위에 올려 돌린다. `npm test` 가 빌드 뒤 부른다.
+ * 임시 검사를 꽂을 때 — `main()` 은 모듈 중간(`main().catch` 줄)에서 불려 첫 await 전까지 동기로 돈다. 그 사이 그 줄 아래쪽 const 를
+ * 만지면 TDZ 로 터진다 — 임시 검사는 한 틱 기다린 뒤(`await null`) 돈다.
+ */
 
 const Module = require('module');
 const stub = require('./obsidian-stub.cjs');
@@ -26,7 +31,11 @@ function makeDoc() {
 global.document = makeDoc();
 // 타이머는 팝아웃 창까지 살도록 `window.setTimeout` 으로 부른다(공식 lint `prefer-window-timers`) —
 // 실물에는 늘 있는 전역이라 노드에도 같은 자리를 세운다. 없으면 그 경로가 하네스에서만 터진다.
-global.window = { setTimeout, clearTimeout, setInterval, clearInterval };
+global.window = {
+	setTimeout, clearTimeout, setInterval, clearInterval,
+	// 실물 `window.document` — 메인 창 문서를 이것으로 읽는 자리가 있다(attachFileMenu). `resetStubs()` 가 문서를 갈아 끼워도 따라간다.
+	get document() { return global.document; },
+};
 
 /** `.bases-view[data-view-type=...]` 안을 우클릭한 것처럼 보이는 대상. */
 function targetInBasesView(viewType) {
@@ -40,6 +49,28 @@ const failures = [];
 function check(name, condition, detail) {
 	if (condition) { pass++; console.log(`  ok   ${name}`); }
 	else { failures.push(name); console.log(`  FAIL ${name}${detail ? ' — ' + detail : ''}`); }
+}
+
+/**
+ * 뷰 옵션 목록을 칸 차례대로 편다 — 묶음(`type: 'group'`)은 그 안 칸을 차례대로 낸다(1.2 요구 29). 코어도 묶음의 `items` 를
+ * 같은 렌더러로 돌리고 칸의 키로 읽고 쓴다(설치본 1.15.1 app.js 오프셋 2201251). 칸 하나를 키로 찾는 검사는 이것을 거친다.
+ */
+function flatOptions(list) {
+	return list.flatMap((option) => (option && option.type === 'group' ? flatOptions(option.items || []) : [option]));
+}
+
+/**
+ * 열 칸이 실제로 받는 폭 규칙 — 인라인 `flex`, 비었으면 채움 표식(`is-fill-width`)이 주는 `1 1 auto`(styles.css), 둘 다 없으면 ''.
+ * 채움 열은 고정 값이라 인라인이 아니라 클래스로 받는다(공식 lint `no-static-styles-assignment`). 클래스가 실제로 그 값을
+ * 주는지는 실브라우저 `lint-style-classes` 가 계산된 값으로 본다.
+ */
+/** styles.css 원문 — CSS 규칙이 있는지 소스로 본다(하네스는 CSS 를 적용하지 않는다). */
+function readStyles() {
+	return require('fs').readFileSync(require('path').join(__dirname, '..', 'styles.css'), 'utf8');
+}
+
+function columnFlexOf(el) {
+	return el.style.flex || (el.hasClass('is-fill-width') ? '1 1 auto' : '');
 }
 
 function makeApp(configValue, vaultConfig, propertyTypes) {
@@ -97,6 +128,8 @@ function makeApp(configValue, vaultConfig, propertyTypes) {
 				return (vaultConfig || {})[key];
 			},
 			getFileByPath(path) { return this.files[path] || null; },
+			/** 볼트의 마크다운 노트 전부(d.ts 공개) — 표 알약 칸의 볼트 값 후보가 이것을 훑는다(1.2 요구 8). */
+			getMarkdownFiles() { return Object.values(this.files).filter((file) => file.extension === 'md'); },
 			/** 파일이든 폴더든 그 경로의 것을 준다(d.ts 공개) — 이름이 비었는지 볼 때 쓴다. */
 			getAbstractFileByPath(path) { return this.files[path] || this.folders[path] || null; },
 			/**
@@ -305,6 +338,11 @@ const seedFrontmatter = (app, frontmatter, entry, fields) => {
 	app.metadataCache.caches[entry.file.path] = { frontmatter: front };
 	return front;
 };
+/**
+ * base 노트를 볼트에도 둔다 — 실물에서 base 결과는 볼트 노트의 일부다. 태그 칸 후보는 볼트 태그만 보므로(1.2 재검토 R1)
+ * 이게 없으면 그 base 노트가 쓴 태그가 하네스에서만 후보에서 빠진다.
+ */
+const putInVault = (app, ...entries) => entries.forEach((entry) => { app.vault.files[entry.file.path] = entry.file; });
 
 /**
  * 실물 마우스 클릭(한 번 또는 더블클릭) — 크로미움이 내는 순서 그대로다(chrome-headless-shell 149 CDP 실측):
@@ -406,6 +444,7 @@ function resetStubs() {
 	Modal.instances.length = 0;
 	Menu.instances.length = 0;
 	stub.AbstractInputSuggest.instances.length = 0;
+	stub.resetScopes();
 	WorkspaceLeaf.instances.length = 0;
 	Notice.messages.length = 0;
 	Setting.built.length = 0;
@@ -417,6 +456,39 @@ function resetStubs() {
 	global.document = makeDoc();
 	// 화면 언어는 구획마다 영어로 되돌린다 — 한 구획의 한국어가 다음 구획의 문구 단언을 깨뜨리지 않게.
 	stub.setLanguage('en');
+}
+
+/**
+ * 값 고르기(카드의 값 알약·목록 속성 줄)의 제안 창 — 1.2 팀 결정 3 으로 코어 메뉴 자리에 **새 값 칸 + 이 base 의 값 목록**이
+ * 섰다. 메뉴 시절 단언을 그대로 읽게 메뉴 모양(`items[].title·checked·click()`)으로 돌려준다. 열린 것이 없으면 null.
+ */
+function valuePicker() {
+	const list = stub.AbstractInputSuggest.instances;
+	const suggest = list[list.length - 1];
+	if (!suggest || !suggest.textInputEl || !suggest.textInputEl.hasClass('bases-plus-value-input')) return null;
+	const inputEl = suggest.textInputEl;
+
+	return {
+		suggest,
+		inputEl,
+		// 입력칸이 화면에 붙어 있는 동안이 "열려 있다" 다.
+		get shown() { return !!inputEl.parent; },
+		get items() {
+			return suggest.getSuggestions(inputEl.value).map((choice) => ({
+				title: choice.kind === 'keep' ? null : choice.value,
+				kind: choice.kind,
+				isNew: choice.isNew,
+				checked: choice.kind !== 'keep' && (suggest.input ? suggest.input.checked.indexOf(choice.value) !== -1 : choice.value === suggest.current),
+				click: () => suggest.selectSuggestion(choice),
+			}));
+		},
+		/** 글자를 친다 — 실물처럼 input 이벤트를 내 제안 창이 다시 거른다. */
+		type(text) { inputEl.value = text; inputEl.dispatch('input'); },
+		/** 키를 누른다 — **코어 키맵 순서로**: 열린 제안 창의 스코프가 먼저 받고, 가져가면 칸에는 오지 않는다. */
+		key(key, extra) { return stub.pressKey(inputEl, Object.assign({ key }, extra || {})); },
+		/** 지금 강조된 줄(Enter 가 고를 줄) — 제안 창이 닫혀 있으면 null. */
+		get highlighted() { return suggest.isOpen ? (suggest.suggestions.values[suggest.suggestions.selectedItem] || null) : null; },
+	};
 }
 
 /** 표시 속성을 안 넘기면 파일 이름 한 열 — 네이티브 getOrder() 기본값과 같다. */
@@ -498,7 +570,11 @@ const pillTexts = (cellEl) =>
 const footerOf = (containerEl) => containerEl.find('bases-plus-footer');
 const pagerTextOf = (barEl) => (barEl ? barEl.find('bases-plus-pager-page').text : null);
 const viewPagerText = (containerEl) => pagerTextOf(footerOf(containerEl));
-const pagerButtons = (barEl) => barEl.findAll('bases-plus-pager-button');
+/**
+ * 페이저의 `‹`·`›`. 뷰 푸터를 넘기면 그 안의 페이저 줄에서 찾는다 — 1.2 요구 1 때는 같은 바닥줄 맨 왼쪽에 같은 모양의
+ * 그룹 모두 접기 단추가 섰다(3차에 머리줄로 옮겼다). 그룹 푸터는 페이저 줄이 곧 그 줄이다.
+ */
+const pagerButtons = (barEl) => (barEl.find('bases-plus-footer-bar') || barEl).findAll('bases-plus-pager-button');
 const visibleRowEls = (containerEl) => containerEl.findAll('bases-plus-row').filter((el) => !isHidden(el));
 const headingEls = (containerEl) =>
 	containerEl.findAll('bases-plus-group-heading').filter((el) => !isHidden(el));
@@ -533,7 +609,7 @@ async function main() {
 		check('컨테이너 자식 노드가 0 이 아니다', containerEl.countNodes() > 0, 'nodes=' + containerEl.countNodes());
 		check('행이 항목 수만큼 생긴다', containerEl.findAll('bases-plus-row').length === 2);
 
-		const options = registration.options(makeConfig());
+		const options = flatOptions(registration.options(makeConfig()));
 		const dropdown = options.find((o) => o.key === 'openMode');
 		check('뷰 옵션에 openMode 드롭다운이 있다', !!dropdown && dropdown.type === 'dropdown');
 		check('openMode 기본값이 modal 이다', dropdown.default === 'modal');
@@ -552,8 +628,8 @@ async function main() {
 
 		const manual = options.find((o) => o.key === 'manualOrderEnabled');
 		check('수동 순서 토글이 있고 기본이 꺼짐이다', !!manual && manual.type === 'toggle' && manual.default === false);
-		// 공통-1 — 그룹 넣기 옵션 둘이 표에도 실린다(그룹 이동·그룹 + 가 읽는다).
-		check('옵션 순서가 명세 G1 + 그룹 수동 순서 + 그룹 대상 속성이다', options.map((o) => o.key).join(',') === 'openMode,rowLimit,pageSize,groupSize,manualOrderEnabled,groupOrderEnabled,groupValueProperty', options.map((o) => o.key).join(','));
+		// 공통-1 — 그룹 넣기 옵션이 표에도 실린다(그룹 이동·그룹 + 가 읽는다). 1.2 3차에 묶으며 열기 방식 바로 뒤로 올라왔다(G1).
+		check('옵션 순서가 명세 G1 그대로다', options.map((o) => o.key).join(',') === 'openMode,groupValueProperty,rowLimit,pageSize,groupSize,manualOrderEnabled,groupOrderEnabled', options.map((o) => o.key).join(','));
 		view.unload();
 	}
 
@@ -1048,7 +1124,8 @@ async function main() {
 		// 1.1(표-6)부터 비마지막 열은 **내용에 맞춘 고정 폭**이고(C2) 마지막 열이 남는 자리를 채운다(C3).
 		// 레이아웃이 없는 하네스에서는 잰 값이 0 이라 하한(40)으로 떨어진다.
 		check('폭을 안 정한 열은 내용 맞춤 폭이 된다', headers[0].style.flex === '0 0 40px', headers[0].style.flex);
-		check('마지막 열은 남는 자리를 채운다', headers[headers.length - 1].style.flex === '1 1 auto', headers[headers.length - 1].style.flex);
+		check('마지막 열은 남는 자리를 채운다', columnFlexOf(headers[headers.length - 1]) === '1 1 auto', columnFlexOf(headers[headers.length - 1]));
+		check('채움은 인라인이 아니라 표식이다(고정 값 — 공식 lint)', headers[headers.length - 1].style.flex === '' && headers[headers.length - 1].hasClass('is-fill-width'));
 
 		// 레이아웃이 없는 하네스라 현재 폭을 직접 넣어 준다 — 실제로는 화면에 그려진 폭이다.
 		headers.forEach((el, i) => { el.offsetWidth = [200, 100, 100][i]; });
@@ -1094,7 +1171,7 @@ async function main() {
 
 		check('저장된 폭을 그대로 복원한다', headerEls(containerEl)[0].style.flex === '0 0 260px');
 		// 버려진 열은 자동 폭으로 돌아간다 — 그 열이 마지막이라 남는 자리를 채우는 쪽이다(C3).
-		check('숫자가 아니거나 최소 폭 미만인 값은 버린다', headerEls(containerEl)[1].style.flex === '1 1 auto', headerEls(containerEl)[1].style.flex);
+		check('숫자가 아니거나 최소 폭 미만인 값은 버린다', columnFlexOf(headerEls(containerEl)[1]) === '1 1 auto', columnFlexOf(headerEls(containerEl)[1]));
 		view.unload();
 	}
 
@@ -1165,25 +1242,25 @@ async function main() {
 		const { app } = makeApp('visible');
 		const { registration, view } = await mount(app, [makeEntry('Note A')]);
 
-		const legacy = registration.options(makeConfig({ get: (k) => (k === 'pageSize' ? 30 : undefined) }));
+		const legacy = flatOptions(registration.options(makeConfig({ get: (k) => (k === 'pageSize' ? 30 : undefined) })));
 		check('구버전 숫자 값이 자리표시자로 보인다', legacy.find((o) => o.key === 'pageSize').placeholder === '30');
 
-		const fresh = registration.options(makeConfig());
+		const fresh = flatOptions(registration.options(makeConfig()));
 		check('설정이 없으면 자리표시자가 기본값이다', fresh.find((o) => o.key === 'pageSize').placeholder === '50');
 
 		// 숫자 칸은 자기 방식일 때만 보인다 — 안 쓰이는 칸을 남겨 두면 그 값이 먹는 줄로 읽힌다(G1).
-		const showAll = registration.options(makeConfig());
+		const showAll = flatOptions(registration.options(makeConfig()));
 		check('Show all 이면 두 숫자 칸을 모두 감춘다', showAll.find((o) => o.key === 'pageSize').shouldHide() === true && showAll.find((o) => o.key === 'groupSize').shouldHide() === true);
 
-		const pages = registration.options(makeConfig({ get: (k) => (k === 'rowLimit' ? 'pages' : undefined) }));
+		const pages = flatOptions(registration.options(makeConfig({ get: (k) => (k === 'rowLimit' ? 'pages' : undefined) })));
 		check('Pages 면 Rows per page 만 보인다', pages.find((o) => o.key === 'pageSize').shouldHide() === false && pages.find((o) => o.key === 'groupSize').shouldHide() === true);
 
 		for (const mode of ['group-top', 'group-pages']) {
-			const grouped = registration.options(makeConfig({ get: (k) => (k === 'rowLimit' ? mode : undefined) }));
+			const grouped = flatOptions(registration.options(makeConfig({ get: (k) => (k === 'rowLimit' ? mode : undefined) })));
 			check(`${mode} 면 Rows per group 만 보인다`, grouped.find((o) => o.key === 'groupSize').shouldHide() === false && grouped.find((o) => o.key === 'pageSize').shouldHide() === true);
 		}
 
-		const legacyOff = registration.options(makeConfig({ get: (k) => (k === 'limitRows' ? false : undefined) }));
+		const legacyOff = flatOptions(registration.options(makeConfig({ get: (k) => (k === 'limitRows' ? false : undefined) })));
 		check('예전 뷰의 감추기 판정도 새 규칙을 탄다', legacyOff.find((o) => o.key === 'pageSize').shouldHide() === true);
 		view.unload();
 	}
@@ -1197,7 +1274,7 @@ async function main() {
 		const { plugin, view, containerEl, registration } = await mount(app, many, { get: (k) => (k === 'rowLimit' ? 'pages' : undefined) }, { defaultPageSize: 8 });
 
 		check('뷰가 비어 있으면 설정 기본값을 쓴다', visibleRows(containerEl) === 8, 'rows=' + visibleRows(containerEl));
-		check('자리표시자도 설정 기본값을 따른다', registration.options(makeConfig()).find((o) => o.key === 'pageSize').placeholder === '8');
+		check('자리표시자도 설정 기본값을 따른다', flatOptions(registration.options(makeConfig())).find((o) => o.key === 'pageSize').placeholder === '8');
 
 		// 설정을 바꾸면 이미 열려 있는 뷰가 곧바로 따라와야 한다.
 		plugin.settings.defaultPageSize = 3;
@@ -2367,6 +2444,118 @@ async function main() {
 		view.unload();
 	}
 
+	console.log('\n[28b] 1.2 요구 1 — 머리줄 단추 하나로 그룹을 모두 접고 모두 편다 (팀 결정 2 · 3차에 바닥줄에서 옮김)');
+	/**
+	 * 그룹 모두 접기 단추 — 표는 머리줄, 타임라인은 왼쪽 판 머리(코너)에 선다(1.2 3차 마스터 요청 "버튼 위치만 위쪽에").
+	 * 자리·겹침·sticky 는 CSS 라 실브라우저 `head-collapse` 가 잰다. 여기서는 어느 줄의 자식인지와 동작을 본다.
+	 */
+	const collapseAllOf = (containerEl) => containerEl.find('bases-plus-head-collapse');
+	/*
+	 * 단추가 안 서는 회귀에서도 던지지 않고 **실패로 센다** — 빈 요소로 바꿔 뒤 단언이 하나씩 실패하게 둔다.
+	 * 던지면 첫 실패 뒤 검사 약 1,700건이 안 돈다(교차 검토 지적 4).
+	 */
+	const orBlank = (el, tag) => el || new FakeEl(tag || 'div');
+	resetStubs();
+	{
+		const { view, containerEl, config } = await mountGrouped({ collapsedGroups: ['옛값'] });
+		const button = orBlank(collapseAllOf(containerEl), 'button');
+		const firstHeadFlagged = () => headerEls(containerEl).map((el) => el.hasClass('has-collapse-all')).join(',');
+
+		check('단추가 머리줄의 자식이다 (붙박이 머리줄 — 내려가도 그 자리)', !!collapseAllOf(containerEl) && button.parent === containerEl.find('bases-plus-thead') && !isHidden(button));
+		check('열 칸 안이 아니다 (열 끌기·폭 조절·열 메뉴에 걸리지 않는다)', headerEls(containerEl).every((el) => el.find('bases-plus-head-collapse') === null));
+		check('페이저 버튼과 같은 모양의 단추다', !!button && button.tag === 'button' && button.hasClass('bases-plus-pager-button') && button.attrs.type === 'button');
+		check('펴진 그룹이 있으면 "모두 접기" 다 — 코어 파일 탐색기 단추의 글리프', button.iconName === 'lucide-chevrons-down-up' && button.attrs['aria-label'] === 'Collapse all', `${button.iconName} ${button.attrs['aria-label']}`);
+		check('첫 열 머리만 단추만큼 비켜 선다 (표식)', firstHeadFlagged() === 'true,false', firstHeadFlagged());
+		check('넘길 페이지가 없으면 바닥줄이 없다 (단추가 위로 갔다 — 빈 30px 띠를 남기지 않는다)', footerOf(containerEl) === null);
+
+		button.dispatch('click');
+		check('누르면 그룹이 모두 접힌다', headingEls(containerEl).every((el) => el.hasClass('is-collapsed')) && visibleRowEls(containerEl).length === 0);
+		check(
+			'접힘은 그룹 하나를 접을 때와 같은 자리에 쓴다 — 없는 그룹의 기록은 그대로 둔다',
+			JSON.stringify(config.stored.collapsedGroups) === '["옛값","진행중","완료"]',
+			JSON.stringify(config.stored.collapsedGroups)
+		);
+		check('전부 접히면 "모두 펼치기" 로 바뀐다', orBlank(collapseAllOf(containerEl)).iconName === 'lucide-chevrons-up-down' && orBlank(collapseAllOf(containerEl)).attrs['aria-label'] === 'Expand all');
+		check('다시 그려도 같은 단추다 (머리줄을 새로 만들지 않는다)', collapseAllOf(containerEl) === button);
+
+		button.dispatch('click');
+		check('다시 누르면 모두 펴진다', headingEls(containerEl).every((el) => !el.hasClass('is-collapsed')) && visibleRowEls(containerEl).length === 3);
+		check('편 그룹만 기록에서 빠진다', JSON.stringify(config.stored.collapsedGroups) === '["옛값"]', JSON.stringify(config.stored.collapsedGroups));
+
+		// 하나만 접힌 상태 — 하나라도 펴져 있으면 단추는 "모두 접기" 다(코어와 같은 판정).
+		headingEls(containerEl)[1].dispatch('click');
+		check('(전제) 한 그룹만 접혔다', headingEls(containerEl)[1].hasClass('is-collapsed') && !headingEls(containerEl)[0].hasClass('is-collapsed'));
+		check('섞여 있으면 여전히 "모두 접기" 다', button.attrs['aria-label'] === 'Collapse all');
+		button.dispatch('click');
+		check('섞여 있을 때 누르면 나머지도 접힌다', headingEls(containerEl).every((el) => el.hasClass('is-collapsed')));
+
+		// 그룹 기준을 빼면 단추가 물러나고 첫 열 머리도 제자리로 돌아온다. 넘길 것이 없으니 바닥줄도 없다(B2).
+		view.config.groupBy = undefined;
+		view.data = { data: view.data.data, properties: view.data.properties, groupedData: [{ key: null, hasKey: () => false, entries: view.data.data }] };
+		view.onDataUpdated();
+		check('그룹이 없으면 단추가 물러난다', isHidden(button));
+		check('그룹이 없으면 첫 열 머리 표식도 걷힌다', firstHeadFlagged() === 'false,false', firstHeadFlagged());
+		check('그룹이 없으면 바닥줄도 없다', footerOf(containerEl) === null);
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 페이지로 자른 표 — 다른 페이지에 있는 그룹까지 "모두" 다. 페이저는 바닥줄 그대로, 단추는 머리줄이다.
+		const { view, containerEl, config } = await mountGrouped({ rowLimit: 'pages', pageSize: '2' });
+		const footer = orBlank(footerOf(containerEl));
+
+		check('(전제) 이 페이지에는 한 그룹만 보인다', headingEls(containerEl).filter((el) => !isHidden(el)).length === 1, String(headingEls(containerEl).filter((el) => !isHidden(el)).length));
+		check('페이저는 바닥줄에, 단추는 머리줄에 선다', !!footer.find('bases-plus-footer-bar') && !isHidden(footer.find('bases-plus-footer-bar')) && !!collapseAllOf(containerEl) && !isHidden(collapseAllOf(containerEl)) && collapseAllOf(containerEl).parent === containerEl.find('bases-plus-thead'));
+		check('바닥줄에는 페이저 버튼 둘뿐이다', footer.findAll('bases-plus-pager-button').length === 2 && footer.find('bases-plus-head-collapse') === null);
+		orBlank(collapseAllOf(containerEl), 'button').dispatch('click');
+		check('다른 페이지의 그룹도 함께 접힌다', JSON.stringify(config.stored.collapsedGroups) === '["진행중","완료"]', JSON.stringify(config.stored.collapsedGroups));
+		check('접어도 페이지 수는 그대로다 (단추가 비켜나지 않는다)', viewPagerText(containerEl) === '1 / 2', String(viewPagerText(containerEl)));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		stub.setLanguage('ko');
+		const { view, containerEl } = await mountGrouped();
+		const label = () => orBlank(collapseAllOf(containerEl), 'button').attrs['aria-label'];
+		check('한국어 이름은 코어 파일 탐색기 단추의 말이다', label() === '모두 접기', String(label()));
+		orBlank(collapseAllOf(containerEl), 'button').dispatch('click');
+		check('펼치기 쪽도 코어 말이다', label() === '모두 펼치기', String(label()));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 타임라인 — 왼쪽 판 머리(코너)의 열 이름 줄 맨 왼쪽에 선다. 바닥줄에는 줌·오늘 도구만 남는다.
+		const a = tlEntry('Note A', '2026-08-10', '2026-08-12', '진행중');
+		const b = tlEntry('Note B', '2026-08-14', '2026-08-15', '완료');
+		const groupBy = { property: 'note.status', direction: 'ASC' };
+		const groupedData = [
+			{ key: textValue('진행중'), hasKey: () => true, entries: [a] },
+			{ key: textValue('완료'), hasKey: () => true, entries: [b] },
+		];
+		const tl = await mountTimeline([a, b], {}, { groupBy, data: { groupedData } });
+		const footer = orBlank(footerOf(tl.containerEl));
+		const button = orBlank(collapseAllOf(tl.containerEl), 'button');
+
+		const tlFirstHead = () => tl.containerEl.find('bases-plus-tl-corner-cols').children.filter((el) => el.hasClass('bases-plus-th') && !isHidden(el)).map((el) => el.hasClass('has-collapse-all')).join(',');
+		check('타임라인은 왼쪽 판 머리(코너)에 단추가 선다', !!collapseAllOf(tl.containerEl) && button.parent === tl.containerEl.find('bases-plus-tl-corner') && !isHidden(button));
+		check('열 이름 줄의 자식이 아니다 (판 안 가로 스크롤이 단추를 밀지 않는다)', button.parent !== tl.containerEl.find('bases-plus-tl-corner-cols'));
+		check('타임라인도 첫 열 머리만 비켜 선다 (표식)', /^true(,false)*$/.test(tlFirstHead()), tlFirstHead());
+		check('타임라인 바닥줄에는 도구만 남는다 (단추가 빠졌다)', footer.find('bases-plus-head-collapse') === null && !!footer.find('bases-plus-tl-tools'));
+		button.dispatch('click');
+		check('타임라인 그룹도 모두 접힌다', headingEls(tl.containerEl).every((el) => el.hasClass('is-collapsed')) && JSON.stringify(tl.config.stored.collapsedGroups) === '["진행중","완료"]', JSON.stringify(tl.config.stored.collapsedGroups));
+		check('접힌 그룹의 막대도 감춘다', tlBars(tl.containerEl).every((el) => isHidden(el) || isHidden(el.parent) || el.parent.parent && isHidden(el.parent.parent)));
+		button.dispatch('click');
+		check('타임라인 그룹도 다시 모두 펴진다', headingEls(tl.containerEl).every((el) => !el.hasClass('is-collapsed')) && tl.config.stored.collapsedGroups === undefined);
+		tl.view.unload();
+
+		const plain = await mountTimeline([a, b]);
+		check('그룹이 없는 타임라인에는 단추가 없다 (바닥줄 도구는 그대로)', (collapseAllOf(plain.containerEl) === null || isHidden(collapseAllOf(plain.containerEl))) && !!orBlank(footerOf(plain.containerEl)).find('bases-plus-tl-tools'));
+		plain.view.unload();
+	}
+
 	resetStubs();
 	{
 		// F9 — 그룹마다 N개까지만. 나머지는 `Show all (N)` 로 편다.
@@ -2396,7 +2585,8 @@ async function main() {
 		check('한 페이지에 다 들어가는 그룹에는 페이저를 안 만든다', footers.length === 1);
 		check('그룹 페이저가 그 그룹만 센다', pagerTextOf(footers[0]) === '1 / 2', String(pagerTextOf(footers[0])));
 		check('그룹 페이저는 뷰 푸터와 같은 컨트롤이다', footers[0].findAll('bases-plus-pager-button').length === 2);
-		check('그룹 페이징일 때 뷰 푸터는 서지 않는다 (F3 와 배타)', footerOf(containerEl) === null);
+		// 넘길 뷰 페이지가 없으니 바닥줄이 없다 — 그룹 모두 접기 단추는 머리줄에 있다(1.2 3차).
+		check('그룹 페이징일 때 뷰 페이저는 서지 않는다 (F3 와 배타)', footerOf(containerEl) === null || isHidden(footerOf(containerEl).find('bases-plus-footer-bar')));
 
 		footers[0].findAll('bases-plus-pager-button')[1].dispatch('click');
 		check('그룹 안에서 넘어간다', cellText(visibleRowEls(containerEl)[0], 0) === 'B', cellText(visibleRowEls(containerEl)[0], 0));
@@ -2806,14 +2996,17 @@ async function main() {
 	{
 		// 3(24번 + 추가 요구). 그룹 수동 순서를 **행과 독립된 옵션**으로 분리한다.
 		const { view, containerEl, config, registration } = await mountGrouped();
-		const options = registration.options(makeConfig());
+		const options = flatOptions(registration.options(makeConfig()));
 
 		const groupToggle = options.find((o) => o.key === 'groupOrderEnabled');
 		check('그룹 수동 순서 토글이 따로 있다', !!groupToggle && groupToggle.type === 'toggle');
 		check('기본이 꺼짐이다', groupToggle.default === false);
 		check('문구가 영어 컨트롤 이름이다 (D3-B)', groupToggle.displayName === 'Group manual order');
-		// 그룹 계열 옵션은 끝에 모인다 — 그룹 수동 순서 뒤에 그룹 넣기 둘(공통-1).
-		check('그룹 수동 순서 뒤에 그룹 대상 속성이 온다', options.map((o) => o.key).join(',') === 'openMode,rowLimit,pageSize,groupSize,manualOrderEnabled,groupOrderEnabled,groupValueProperty', options.map((o) => o.key).join(','));
+		/*
+		 * 1.2 3차 — 묶음에 나눠 담았다. 그룹 대상 속성은 보일 때 이것 없이 행을 못 옮겨 묶지 않고 열기 방식 바로 뒤다(칸반과 같은 자리).
+		 * 두 순서 토글은 `Order` 묶음 안에서 이웃한다(행과 그룹은 서로 다른 축).
+		 */
+		check('칸 차례 — 열기 방식·그룹 대상 속성, 표시 묶음, 순서 묶음', options.map((o) => o.key).join(',') === 'openMode,groupValueProperty,rowLimit,pageSize,groupSize,manualOrderEnabled,groupOrderEnabled', options.map((o) => o.key).join(','));
 
 		// 꺼져 있으면 그룹 손잡이가 뜨지 않는다.
 		check('꺼져 있으면 그룹 순서 표식이 없다', containerEl.find('bases-plus-view').hasClass('is-group-ordering') === false);
@@ -3073,6 +3266,11 @@ async function main() {
 	await groupAddTests();
 	await bundle1CalendarTests();
 	await bundle4CalendarTests();
+	await calendarTaskSpanTests();
+	await calendarDoneOrderTests();
+	await calendarTaskNoteTests();
+	await calendarOverdueTests();
+	await calendarTitleMoveTests();
 	await tableFixTests();
 	await colorTests();
 	await bundle4Tests();
@@ -3080,6 +3278,8 @@ async function main() {
 	await bundle5Tests();
 	await columnWidthTests();
 	await kanbanTests();
+	await kanbanInlineEditTests();
+	await kanbanBoardTests();
 	await dragFixTests();
 	await hiddenPoolTests();
 	await i18nTests();
@@ -3102,6 +3302,17 @@ async function main() {
 	await formulaFolderGroupTests();
 	await groupByFirstTests();
 	await reviewGroupTests();
+	await beforeTitleTests();
+	await editSurvivesUpdateTests();
+	await calendarTaskOpenTests();
+	await linkedNameWidthTests();
+	await valueMenuTests();
+	await nonNoteDateWriteTests();
+	await lockedDateGestureTests();
+	await extendedBarGestureTests();
+	await writeGuardDirectTests();
+	await optionGroupTests();
+	await lintStyleTests();
 
 	console.log(`\n결과 — 통과 ${pass} / 실패 ${failures.length}`);
 	if (failures.length) { failures.forEach((f) => console.log('  - ' + f)); process.exit(1); }
@@ -3140,6 +3351,8 @@ async function mountTimeline(entries, stored, options) {
 	if (opts.groupBy) config.groupBy = opts.groupBy;
 	view.allProperties = properties;
 	view.data = new BasesQueryResult(entries, properties, (opts.data || {}).groupedData);
+	// 첫 그리기 **전에** 치수를 심는 자리 — 하네스에는 레이아웃이 없어, 처음부터 화면 폭이 있는 뷰는 이것으로 흉내 낸다.
+	if (opts.beforeRender) opts.beforeRender(containerEl);
 	view.onDataUpdated();
 
 	return Object.assign({ plugin, view, containerEl, config, registration, properties }, made);
@@ -3170,12 +3383,18 @@ async function timelineTests() {
 		check('판 경계 손잡이가 코너에 있다', containerEl.find('bases-plus-tl-divider').parent.hasClass('bases-plus-tl-corner'));
 
 		const options = registration.options(makeConfig());
+		const shape = options.map((o) => (o.type === 'group' ? `[${o.displayName}]` : o.key)).join(',');
 		check(
-			// 그룹 더하기 옵션 둘은 표의 그룹 옵션 **뒤·색 앞**에 온다(1.1 공통-5) — 그룹 계열을 한 덩어리로 둔다.
-			'옵션 순서가 명세 H 그대로다',
-			options.map((o) => o.key).join(',') ===
-				'startDate,endDate,inProgressProperty,inProgressValue,openMode,rowLimit,pageSize,groupSize,manualOrderEnabled,groupOrderEnabled,groupValueProperty,colorBy,barLabel,showOutlinks',
-			options.map((o) => o.key).join(',')
+			// 1.2 3차 — 묶음에 나눠 담았다. 묶지 않는 칸은 날짜 둘과 표의 열기 방식·그룹 대상 속성뿐이다(명세 H).
+			'최상위 모양이 명세 H 그대로다',
+			shape === 'startDate,endDate,openMode,groupValueProperty,[Display],[Items],[Order],[Links],[In progress]',
+			shape
+		);
+		check(
+			'칸 차례가 명세 H 그대로다',
+			flatOptions(options).map((o) => o.key).join(',') ===
+				'startDate,endDate,openMode,groupValueProperty,rowLimit,pageSize,groupSize,colorBy,barLabel1,barLabel2,barLabel3,barLabel,manualOrderEnabled,groupOrderEnabled,showOutlinks,showBacklinks,inProgressProperty,inProgressValue',
+			flatOptions(options).map((o) => o.key).join(',')
 		);
 		check('날짜 속성 둘이 맨 위다', options[0].type === 'property' && options[1].type === 'property');
 		view.unload();
@@ -3638,8 +3857,173 @@ async function timelineTests() {
 	resetStubs();
 	{
 		const { view, registration } = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')]);
-		const option = registration.options(makeConfig()).find((o) => o.key === 'barLabel');
+		const option = flatOptions(registration.options(makeConfig())).find((o) => o.key === 'barLabel');
 		check('Bar label 은 여러 줄을 받는 종류다', option.type === 'multitext', option.type);
+		view.unload();
+	}
+
+	console.log('\n[52b] 막대 글자 고르기 칸 셋 — 예전 글자 칸 값도 그대로 읽는다 (1.2 요구 34)');
+	resetStubs();
+	{
+		const { view, registration, config } = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')]);
+		const options = flatOptions(registration.options(config));
+		const picks = ['barLabel1', 'barLabel2', 'barLabel3'].map((key) => options.find((o) => o.key === key));
+		check('고르기 칸이 셋이다', picks.every((o) => !!o && o.type === 'property'), JSON.stringify(picks.map((o) => o && o.type)));
+		check('이름은 Bar label 1·2·3 이다', picks.map((o) => o && o.displayName).join('|') === 'Bar label 1|Bar label 2|Bar label 3', picks.map((o) => o && o.displayName).join('|'));
+		const legacy = options.find((o) => o.key === 'barLabel');
+		check('예전 글자 칸은 값이 없으면 감춘다', !!legacy && typeof legacy.shouldHide === 'function' && legacy.shouldHide() === true);
+		config.set('barLabel', ['note.status']);
+		const hidden = () => (legacy && typeof legacy.shouldHide === 'function' ? legacy.shouldHide() : null);
+		check('예전 칸에 값이 있고 고르기 칸이 비면 보인다(그 값이 쓰이는 중이다)', hidden() === false);
+		config.set('barLabel2', 'note.start');
+		check('고르기 칸을 하나라도 정하면 예전 칸은 다시 감춘다(쓰이지 않는다)', hidden() === true);
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		stub.setLanguage('ko');
+		const { view, registration, config } = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')]);
+		const names = flatOptions(registration.options(config)).filter((o) => /^barLabel/.test(o.key)).map((o) => o.displayName);
+		check('한국어 이름', names.join('|') === '막대 글자 1|막대 글자 2|막대 글자 3|막대 글자 (예전 글자 칸)', names.join('|'));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		const label = (containerEl) => containerEl.find('bases-plus-tl-bar-label').text;
+		const { view, containerEl } = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12', '진행중')], {
+			barLabel1: 'note.status',
+		});
+		check('고른 속성의 값이 막대 글자다', label(containerEl) === '진행중', label(containerEl));
+
+		view.config.set('barLabel2', 'note.start');
+		view.onDataUpdated();
+		check('셋까지 차례대로 이어 붙인다', label(containerEl) === '진행중 · 2026-08-10', label(containerEl));
+
+		view.config.set('barLabel1', null);
+		view.onDataUpdated();
+		check('빈 칸은 건너뛴다(둘째만 정해도 된다)', label(containerEl) === '2026-08-10', label(containerEl));
+
+		view.config.set('barLabel', ['note.status']);
+		view.onDataUpdated();
+		check('고르기 칸이 예전 글자 칸을 이긴다', label(containerEl) === '2026-08-10', label(containerEl));
+
+		view.config.set('barLabel2', null);
+		view.onDataUpdated();
+		check('고르기 칸을 모두 비우면 예전 글자 칸 값으로 돌아간다(쓰던 base 그대로)', label(containerEl) === '진행중', label(containerEl));
+		view.unload();
+	}
+
+	console.log('\n[52c] 왼쪽 판 안 가로 스크롤 — 넘칠 때만 띠가 서고, 판 위 가로 휠이 판만 민다 (1.2 요구 32)');
+	resetStubs();
+	{
+		// 하네스에는 레이아웃이 없다 — 열 머리 칸의 폭과 머리 줄 폭을 실물처럼 심는다(열 둘 × 150 = 300, 판 안 200 → 100 넘침).
+		const { view, containerEl } = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')]);
+		const strip = containerEl.find('bases-plus-tl-pane-scroll');
+		const scrollEl = containerEl.find('bases-plus-timeline');
+		check('넘치지 않으면 띠가 없다(지금 화면 그대로)', !!strip && isHidden(strip));
+		check('넘치지 않으면 밀기 표식도 없다', !scrollEl.hasClass('is-pane-scrolled'));
+		// 띠가 없는 코드(고치기 전)로 대조할 때 예외로 터지지 않고 빨개지게 한다.
+		if (!strip) { view.unload(); } else {
+
+		const cols = containerEl.find('bases-plus-tl-corner-cols');
+		cols.clientWidth = 200;
+		cols.children.filter((el) => el.hasClass('bases-plus-th')).forEach((el) => { el.offsetWidth = 150; });
+		strip.scrollLeft = 0;
+		view.onDataUpdated();
+		check('넘치면 띠가 선다', !isHidden(strip));
+		check('띠 안쪽 폭은 판 폭 + 넘친 만큼이다', strip.find('bases-plus-tl-pane-spacer').style.width === '420px', String(strip.find('bases-plus-tl-pane-spacer').style.width));
+
+		const cellEl = containerEl.find('bases-plus-tl-label').find('bases-plus-cell');
+		const wheel = scrollEl.dispatch('wheel', { deltaX: 30, deltaY: 0, target: cellEl });
+		check('판 위 가로 휠은 판을 민다', scrollEl.style['--bases-plus-tl-pane-scroll'] === '30px' && scrollEl.hasClass('is-pane-scrolled'), String(scrollEl.style['--bases-plus-tl-pane-scroll']));
+		check('그 휠은 우리가 받는다(타임라인으로 안 간다)', wheel.defaultPrevented === true);
+		check('띠도 같은 자리다(띠가 정본)', strip.scrollLeft === 30, String(strip.scrollLeft));
+
+		const atEnd = scrollEl.dispatch('wheel', { deltaX: 500, deltaY: 0, target: cellEl });
+		check('넘친 만큼에서 멈춘다', scrollEl.style['--bases-plus-tl-pane-scroll'] === '100px', String(scrollEl.style['--bases-plus-tl-pane-scroll']));
+		check('(그 휠도 받았다)', atEnd.defaultPrevented === true);
+		/*
+		 * 1.2 2차 확인 — "왼쪽 판 아래 가 스크롤이 끝까지 가면 타임라인도 같이 움직인다 → 왼쪽 판 스크롤은 거기서만". 전에는 끝에서
+		 * 바깥으로 넘겼다(겹친 스크롤의 기본 동작). 이제 판 위 가로 몸짓은 끝에서도 판이 갖는다 — 넘기지 않고 받아서 버린다.
+		 */
+		const chained = scrollEl.dispatch('wheel', { deltaX: 40, deltaY: 0, target: cellEl });
+		check('끝에서 더 굴려도 바깥(날짜 트랙)으로 넘기지 않는다 — 판이 받는다', chained.defaultPrevented === true && scrollEl.style['--bases-plus-tl-pane-scroll'] === '100px', String(scrollEl.style['--bases-plus-tl-pane-scroll']));
+
+		/*
+		 * 세로만인 휠은 손대지 않는다(브라우저 그대로). 세로가 주인인 비스듬한 휠(트랙패드)은 가로 몫을 날짜 트랙에 안 보내려고 막고,
+		 * 세로 몫만 우리가 굴린다 — 판도 안 민다(리드 결정 — 판 위 가로 몫은 언제나 판의 것, 교차 검토 팀 기본값 4).
+		 */
+		const vertical = scrollEl.dispatch('wheel', { deltaX: 0, deltaY: 30, target: cellEl });
+		check('판 위 세로 휠은 막지 않는다', vertical.defaultPrevented !== true);
+		scrollEl.scrollHeight = 1000;
+		scrollEl.clientHeight = 200;
+		scrollEl.scrollTop = 0;
+		scrollEl.scrollLeft = 300;
+		const diagonal = scrollEl.dispatch('wheel', { deltaX: -3, deltaY: 30, target: cellEl });
+		check('세로가 주인인 비스듬한 휠 — 막아서 가로 몫이 날짜 트랙으로 안 간다, 판도 안 민다', diagonal.defaultPrevented === true && scrollEl.scrollLeft === 300 && scrollEl.style['--bases-plus-tl-pane-scroll'] === '100px', `${diagonal.defaultPrevented} / ${scrollEl.scrollLeft} / ${scrollEl.style['--bases-plus-tl-pane-scroll']}`);
+		check('그 휠의 세로 몫은 우리가 굴린다', scrollEl.scrollTop === 30, String(scrollEl.scrollTop));
+
+		const trackEl = containerEl.find('bases-plus-tl-track');
+		strip.scrollLeft = 0;
+		strip.dispatch('scroll');
+		const before = scrollEl.dispatch('wheel', { deltaX: -40, deltaY: 0, target: cellEl });
+		check('앞 끝에서 더 굴려도 넘기지 않는다', before.defaultPrevented === true && scrollEl.style['--bases-plus-tl-pane-scroll'] === '0px', String(scrollEl.style['--bases-plus-tl-pane-scroll']));
+		const shifted = scrollEl.dispatch('wheel', { deltaX: 0, deltaY: 30, shiftKey: true, target: cellEl });
+		check('Shift+휠(세로 값)은 가로로 읽어 판을 민다', shifted.defaultPrevented === true && scrollEl.style['--bases-plus-tl-pane-scroll'] === '30px', String(scrollEl.style['--bases-plus-tl-pane-scroll']));
+		strip.scrollLeft = 0;
+		strip.dispatch('scroll');
+		const onTrack = scrollEl.dispatch('wheel', { deltaX: 30, deltaY: 0, target: trackEl });
+		check('트랙 위 가로 휠은 지금처럼 타임라인 몫이다', onTrack.defaultPrevented !== true && scrollEl.style['--bases-plus-tl-pane-scroll'] === '0px', String(scrollEl.style['--bases-plus-tl-pane-scroll']));
+
+		cols.clientWidth = 400;
+		view.onDataUpdated();
+		check('넘침이 없어지면 띠가 사라지고 밀기가 0 이다', isHidden(strip) && scrollEl.style['--bases-plus-tl-pane-scroll'] === '0px' && !scrollEl.hasClass('is-pane-scrolled'));
+		// 리드 결정 — 띠가 없어 밀 판이 없어도 판 위 가로 몸짓은 판의 것이다(받아서 버린다). 머리의 왼쪽 위 칸·손잡이 열도 판이다.
+		const unscrollable = scrollEl.dispatch('wheel', { deltaX: 30, deltaY: 0, target: cellEl });
+		check('판이 넘치지 않아도 판 위 가로 휠은 날짜 트랙으로 안 간다', unscrollable.defaultPrevented === true && scrollEl.style['--bases-plus-tl-pane-scroll'] === '0px', String(scrollEl.style['--bases-plus-tl-pane-scroll']));
+		const corner = scrollEl.dispatch('wheel', { deltaX: 30, deltaY: 0, target: containerEl.find('bases-plus-tl-corner') });
+		check('머리의 왼쪽 위 칸에서도 같다', corner.defaultPrevented === true);
+		const afterAll = scrollEl.dispatch('wheel', { deltaX: 30, deltaY: 0, target: trackEl });
+		check('(그대로) 날짜 트랙 위 가로 휠은 지금처럼 날짜 트랙 몫이다', afterAll.defaultPrevented !== true);
+		view.unload();
+		}
+	}
+
+	console.log('\n[52d] 판 위 느린 가로 몸짓 — 판이 정수 px 로만 밀려도 못 민 나머지를 모아 값만큼 쌓는다(쉬거나 방향이 바뀌면 버린다)');
+	resetStubs();
+	{
+		/*
+		 * 판은 정수 px 로 민다. 느린 몸짓(한 번 1 미만 — 맥 트랙패드의 느린 끝)을 그대로 반올림하면 0.4 는 멎고 0.75 는 1 로 부풀었다.
+		 * 알약 칸·세로 굴리기의 같은 꼴(브라우저가 넣는 값을 기기 픽셀로 맞춘다)은 레이아웃이 있어야 보여 실브라우저 `timeline-pane-slow-swipe`.
+		 */
+		const { view, containerEl } = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')]);
+		const scrollEl = containerEl.find('bases-plus-timeline');
+		const strip = containerEl.find('bases-plus-tl-pane-scroll');
+		const cols = containerEl.find('bases-plus-tl-corner-cols');
+		cols.clientWidth = 200;
+		cols.children.filter((el) => el.hasClass('bases-plus-th')).forEach((el) => { el.offsetWidth = 150; });
+		strip.scrollLeft = 0;
+		view.onDataUpdated();
+		const cellEl = containerEl.find('bases-plus-tl-label').find('bases-plus-cell');
+		const pane = () => scrollEl.style['--bases-plus-tl-pane-scroll'];
+		let at = 1000;
+		const wheel = (dx, gap) => { at += gap === undefined ? 10 : gap; return scrollEl.dispatch('wheel', { deltaX: dx, deltaY: 0, target: cellEl, timeStamp: at }); };
+
+		for (let i = 0; i < 20; i++) wheel(0.4);
+		check('한 번 0.4 를 스무 번 — 판이 8px 밀린다(반올림으로 멎지 않는다)', pane() === '8px', String(pane()));
+		for (let i = 0; i < 20; i++) wheel(0.75);
+		check('한 번 0.75 를 스무 번 — 판이 15px 더 밀린다(1 로 부풀지 않는다)', pane() === '23px', String(pane()));
+
+		// 잠시 멈추면 새 몸짓이다 — 모아 둔 나머지를 버린다. 방향이 바뀌어도 버린다.
+		wheel(0.4);
+		wheel(0.4, 500);
+		check('쉬었다 온 몸짓은 앞 나머지를 더하지 않는다(0.4 둘 — 그대로)', pane() === '23px', String(pane()));
+		// 지금 나머지는 +0.4 다. 버리면 −0.4 둘이 −0.8 이라 한 칸 뒤로, 안 버리면 +0.4 에 먹혀 그대로다.
+		wheel(-0.4);
+		wheel(-0.4);
+		check('방향이 바뀌면 앞 나머지를 버린다(−0.4 둘 — 한 칸 뒤로)', pane() === '22px', String(pane()));
 		view.unload();
 	}
 
@@ -3662,6 +4046,304 @@ async function timelineTests() {
 
 		check('화면이 넓어지면 축도 그만큼 길어진다', wide >= 1600 - 320, String(wide));
 		check('데이터만으로 잡던 폭보다 길다', wide > narrow, `${narrow} -> ${wide}`);
+		view.unload();
+	}
+
+	console.log('\n[53b] 축 끝 뒤에 화면 한 폭, 끝에 닿으면 한 폭 더 (1.2 요구 33 — 무한 스크롤)');
+	resetStubs();
+	{
+		/*
+		 * 표본은 **오늘보다 한 달 앞**이다 — 축은 데이터와 오늘을 함께 덮어, 데이터가 오늘 근처면 길이가 최소 눈금(14)에 걸려
+		 * 여유가 그만큼 가려진다. 한 달 앞이면 데이터 길이가 늘 최소보다 길어 날짜가 바뀌어도 뜻이 같다.
+		 */
+		const isoFromToday = (n) => { const at = todayDate(); at.setDate(at.getDate() + n); return isoOf(at); };
+		const { view, containerEl, config } = await mountTimeline([tlEntry('Note A', isoFromToday(-30), isoFromToday(-28))]);
+		const scrollEl = containerEl.find('bases-plus-timeline');
+		const axis = () => Math.round(parseFloat(scrollEl.style['--bases-plus-tl-axis-width']));
+		const todayLeft = () => scrollEl.style['--bases-plus-tl-today-left'];
+		const bare = axis();
+		const bareToday = parseFloat(todayLeft());
+
+		// 판 320 + 트랙 640 — 화면 한 폭은 일 배율(32px)로 20칸이다.
+		scrollEl.clientWidth = 320 + 640;
+		view.onDataUpdated();
+		const padded = axis();
+		/*
+		 * 1.2 2차 확인부터 **앞쪽에도** 같은 한 폭이 붙는다("왼쪽으로도 무한으로" — [53e]). 앞에 붙은 폭은 원점을 그만큼 당겨 오늘 자리가
+		 * 그만큼 밀리는 것으로 재고, 뒤에 붙은 폭은 늘어난 전체에서 그것을 뺀 나머지로 잰다.
+		 */
+		const head = parseFloat(todayLeft()) - bareToday;
+		check('축 앞에 화면 한 폭(20칸)이 붙는다 — 원점이 그만큼 당겨진다', head === 640, `오늘 자리 ${bareToday} -> ${todayLeft()}`);
+		check('축 끝 뒤에 화면 한 폭(20칸)이 붙는다', padded - bare - head === 640, `${bare} -> ${padded} (앞 ${head})`);
+		const today = todayLeft();
+
+		// 오른쪽 끝까지 민다 → 한 폭 더.
+		scrollEl.scrollWidth = 320 + padded;
+		scrollEl.scrollLeft = scrollEl.scrollWidth - scrollEl.clientWidth;
+		scrollEl.dispatch('scroll');
+		check('끝에 닿으면 한 폭 더 늘어난다', axis() - padded === 640, `${padded} -> ${axis()}`);
+		check('원점은 그대로다(오늘 자리가 같다 — 보던 화면이 안 밀린다)', todayLeft() === today, `${today} -> ${todayLeft()}`);
+
+		// 끝이 아니면 늘지 않는다.
+		const grown = axis();
+		scrollEl.scrollWidth = 320 + grown;
+		scrollEl.scrollLeft = 100;
+		scrollEl.dispatch('scroll');
+		check('끝이 아니면 늘지 않는다', axis() === grown, `${grown} -> ${axis()}`);
+		check('늘린 만큼은 저장하지 않는다(보는 자리)', Object.keys(config.stored).every((key) => !/tail|screen/i.test(key)), Object.keys(config.stored).join(','));
+		view.unload();
+	}
+
+	console.log('\n[53c] 트랙이 눈금 하나도 안 보이면 늘리지 않고, 늘리기는 열 번까지 (교차 검토 지적 1·3)');
+	resetStubs();
+	{
+		const isoFromToday = (n) => { const at = todayDate(); at.setDate(at.getDate() + n); return isoOf(at); };
+		const { view, containerEl } = await mountTimeline([tlEntry('Note A', isoFromToday(-30), isoFromToday(-28))]);
+		const scrollEl = containerEl.find('bases-plus-timeline');
+		const axis = () => Math.round(parseFloat(scrollEl.style['--bases-plus-tl-axis-width']));
+		let renders = 0;
+		const original = view.onDataUpdated.bind(view);
+		view.onDataUpdated = () => { renders++; return original(); };
+		// 끝에 둔 채 스크롤 이벤트를 n 번 — 세로 굴리기도 같은 이벤트다. 늘면 끝도 따라 옮긴다(보던 자리 그대로).
+		const scrollAtEnd = (times) => {
+			for (let i = 0; i < times; i++) {
+				scrollEl.scrollWidth = 320 + axis();
+				scrollEl.dispatch('scroll');
+			}
+		};
+
+		for (const width of [300, 340]) {
+			// 판 320 보다 좁은 뷰(트랙 0), 트랙 20px(눈금 32px 하나도 안 된다) — 좁은 분할 창·임베드에서 저장된 판 폭이 넓을 때다.
+			scrollEl.clientWidth = width;
+			view.onDataUpdated();
+			renders = 0;
+			const before = axis();
+			scrollEl.scrollWidth = 320 + before;
+			scrollEl.scrollLeft = scrollEl.scrollWidth - width;
+			scrollAtEnd(10);
+			check(`뷰 폭 ${width} — 끝에서 굴려도 다시 그리지 않는다`, renders === 0, String(renders));
+			check(`뷰 폭 ${width} — 축도 그대로다`, axis() === before, `${before} -> ${axis()}`);
+		}
+
+		// 트랙이 눈금 하나 남짓(40px)이면 늘리되, 늘린 자리에 머문 채로는 다시 안 는다(한 번에 눈금 둘 이상).
+		scrollEl.clientWidth = 360;
+		view.onDataUpdated();
+		renders = 0;
+		scrollEl.scrollWidth = 320 + axis();
+		scrollEl.scrollLeft = scrollEl.scrollWidth - 360;
+		const narrow = axis();
+		scrollAtEnd(10);
+		check('트랙이 좁아도 한 번 늘고, 같은 자리에서 다시 안 는다', renders === 1 && axis() - narrow >= 2 * 32, `${renders}회, ${narrow} -> ${axis()}`);
+
+		// 상한 — 트랙 640px 에서 끝까지 미는 것을 열다섯 번. 열 번까지만 는다(바로 위에서 한 번 늘어 남은 것은 아홉 번).
+		scrollEl.clientWidth = 320 + 640;
+		view.onDataUpdated();
+		renders = 0;
+		const grownSteps = [];
+		for (let i = 0; i < 15; i++) {
+			const at = axis();
+			scrollEl.scrollWidth = 320 + at;
+			scrollEl.scrollLeft = scrollEl.scrollWidth - scrollEl.clientWidth;
+			scrollEl.dispatch('scroll');
+			grownSteps.push(axis() - at);
+		}
+		check('늘리기는 열 번까지다(그 뒤로는 축이 그대로)', grownSteps.filter((d) => d > 0).length === 9 && grownSteps.slice(9).every((d) => d === 0), grownSteps.join(','));
+		view.unload();
+	}
+
+	console.log('\n[53d] 처음 열면 오늘 자리 — 오늘 단추와 같은 자리, 그 뒤 다시 그리기는 보던 자리 (1.2 2차 확인)');
+	resetStubs();
+	{
+		/*
+		 * 원문 "처음 화면이 열리면 오늘 기준으로 해야 한다". 표본은 오늘보다 넉 달 앞·일곱 달 뒤 — 처음 자리(예전에는 축 맨 앞)와
+		 * 오늘 자리가 화면 한 폭 넘게 떨어져야 둘이 갈린다. 날짜가 바뀌어도 오늘에서 센 거리라 뜻이 같다.
+		 * 하네스에는 레이아웃이 없다 — 판 320 + 트랙 640 을 첫 그리기 **전에** 심는다(`beforeRender`). 스텁 요소는 `scrollLeft` 가
+		 * 없어(실물은 늘 0 이다) 같이 심는다.
+		 */
+		const isoFromToday = (n) => { const at = todayDate(); at.setDate(at.getDate() + n); return isoOf(at); };
+		const laidOut = (el) => { const scrollEl = el.find('bases-plus-timeline'); scrollEl.clientWidth = 320 + 640; scrollEl.scrollLeft = 0; };
+
+		for (const [name, from] of [['지난 데이터', -120], ['앞날 데이터', 200]]) {
+			const { view, containerEl } = await mountTimeline([tlEntry('Note A', isoFromToday(from), isoFromToday(from + 2))], null, { beforeRender: laidOut });
+			const scrollEl = containerEl.find('bases-plus-timeline');
+			const todayAt = parseFloat(scrollEl.style['--bases-plus-tl-today-left']);
+			const axis = parseFloat(scrollEl.style['--bases-plus-tl-axis-width']);
+			const opened = scrollEl.scrollLeft;
+
+			check(`${name} — 축이 오늘을 품는다`, todayAt >= 0 && todayAt + 32 <= axis, `오늘 ${todayAt} / 축 ${axis}`);
+			// 오늘 단추는 오늘 칸 앞머리를 트랙 가운데(640 / 2)에 둔다.
+			check(`${name} — 처음 그리기는 오늘 칸을 트랙 가운데에 두고 연다`, opened === todayAt - 320, `${opened} / 오늘 ${todayAt}`);
+			scrollEl.scrollLeft = 0;
+			containerEl.find('bases-plus-tl-today-button').dispatch('click');
+			check(`${name} — 오늘 단추와 같은 자리다`, scrollEl.scrollLeft === opened, `${opened} / 단추 ${scrollEl.scrollLeft}`);
+
+			// 그 뒤는 보던 자리 — 다시 그리기·옵션 바꾸기가 오늘로 되돌리지 않는다.
+			scrollEl.scrollLeft = 1000;
+			view.onDataUpdated();
+			check(`${name} — 다시 그려도 보던 자리 그대로다`, scrollEl.scrollLeft === 1000, String(scrollEl.scrollLeft));
+			view.config.set('barLabel1', 'note.status');
+			view.onDataUpdated();
+			check(`${name} — 옵션을 바꿔 다시 그려도 그대로다`, scrollEl.scrollLeft === 1000, String(scrollEl.scrollLeft));
+			view.unload();
+		}
+
+		// 처음 그릴 때 화면 폭이 없었으면(숨은 칸·아직 안 붙은 임베드) 그때는 못 간다 — 폭이 생긴 첫 그리기에서 간다.
+		const { view, containerEl } = await mountTimeline([tlEntry('Note A', isoFromToday(-120), isoFromToday(-118))]);
+		const scrollEl = containerEl.find('bases-plus-timeline');
+		check('(전제) 첫 그리기에는 화면 폭이 없다', scrollEl.clientWidth === 0);
+		laidOut(containerEl);
+		view.onDataUpdated();
+		const todayAt = parseFloat(scrollEl.style['--bases-plus-tl-today-left']);
+		check('폭이 생긴 첫 그리기에서 오늘로 간다', scrollEl.scrollLeft === todayAt - 320, `${scrollEl.scrollLeft} / 오늘 ${todayAt}`);
+		scrollEl.scrollLeft = 500;
+		view.onDataUpdated();
+		check('한 번 간 뒤로는 다시 그려도 보던 자리다', scrollEl.scrollLeft === 500, String(scrollEl.scrollLeft));
+		view.unload();
+	}
+
+	console.log('\n[53e] 축 앞에도 화면 한 폭, 왼쪽 끝에 닿으면 한 폭 더 — 보던 자리 그대로, 열 번까지 (1.2 2차 확인)');
+	resetStubs();
+	{
+		/*
+		 * 원문 "날짜 트랙은 왼쪽으로도 무한으로 늘어나야 한다". 오른쪽([53b]·[53c])과 같은 규칙이다 — 늘 한 폭, 끝에 닿으면 한 폭씩,
+		 * 열 번까지, 저장하지 않는다. 다른 점은 원점이 당겨진다는 것 — 그만큼 스크롤을 밀어 보던 날짜를 제자리에 둔다.
+		 */
+		const isoFromToday = (n) => { const at = todayDate(); at.setDate(at.getDate() + n); return isoOf(at); };
+		const laidOut = (el) => { const scrollEl = el.find('bases-plus-timeline'); scrollEl.clientWidth = 320 + 640; scrollEl.scrollLeft = 0; };
+		const { view, containerEl, config } = await mountTimeline([tlEntry('Note A', isoFromToday(-30), isoFromToday(-28))], null, { beforeRender: laidOut });
+		const scrollEl = containerEl.find('bases-plus-timeline');
+		const axis = () => Math.round(parseFloat(scrollEl.style['--bases-plus-tl-axis-width']));
+		const todayAt = () => parseFloat(scrollEl.style['--bases-plus-tl-today-left']);
+		const barLeft = () => px(tlBars(containerEl)[0], 'left');
+		let renders = 0;
+		const original = view.onDataUpdated.bind(view);
+		view.onDataUpdated = () => { renders++; return original(); };
+		const scrollTo = (left) => {
+			scrollEl.scrollWidth = 320 + axis();
+			scrollEl.scrollLeft = left;
+			scrollEl.dispatch('scroll');
+		};
+
+		const before = { axis: axis(), today: todayAt(), bar: barLeft() };
+		scrollTo(0);
+		check('왼쪽 끝에 닿으면 축 앞이 한 폭(20칸) 는다', axis() - before.axis === 640, `${before.axis} -> ${axis()}`);
+		check('원점이 그만큼 당겨진다 — 막대와 오늘 칸이 함께 옮겨진다', barLeft() - before.bar === 640 && todayAt() - before.today === 640, `막대 ${before.bar} -> ${barLeft()}, 오늘 ${before.today} -> ${todayAt()}`);
+		check('보던 자리 그대로다 — 스크롤이 붙인 폭만큼 밀린다', scrollEl.scrollLeft === 640, String(scrollEl.scrollLeft));
+
+		// 늘린 자리에 머문 채로는 다시 안 는다(세로 굴리기도 같은 스크롤 이벤트다). 끝이 아니면 늘지 않는다.
+		renders = 0;
+		for (let i = 0; i < 10; i++) scrollEl.dispatch('scroll');
+		check('늘린 자리에 머문 채로는 다시 그리지 않는다', renders === 0, String(renders));
+		scrollTo(100);
+		check('끝이 아니면 늘지 않는다', renders === 0 && axis() - before.axis === 640, `${renders}회`);
+
+		// 트랙이 눈금 하나도 안 보이면(좁은 분할 창·임베드) 늘리지 않는다 — 오른쪽과 같은 막기.
+		scrollEl.clientWidth = 340;
+		view.onDataUpdated();
+		renders = 0;
+		const narrow = axis();
+		for (let i = 0; i < 5; i++) scrollTo(0);
+		check('트랙이 눈금 하나도 안 되면 왼쪽 끝에서 굴려도 다시 그리지 않는다', renders === 0 && axis() === narrow, `${renders}회, ${narrow} -> ${axis()}`);
+
+		// 상한 — 끝까지 미는 것을 열다섯 번. 열 번까지만 는다(맨 위에서 한 번 늘어 남은 것은 아홉 번).
+		scrollEl.clientWidth = 320 + 640;
+		view.onDataUpdated();
+		const grownSteps = [];
+		for (let i = 0; i < 15; i++) {
+			const at = axis();
+			scrollTo(0);
+			grownSteps.push(axis() - at);
+		}
+		check('앞으로 늘리기도 열 번까지다(그 뒤로는 축이 그대로)', grownSteps.filter((d) => d > 0).length === 9 && grownSteps.slice(9).every((d) => d === 0), grownSteps.join(','));
+		check('앞으로 늘려도 뒤쪽 횟수는 그대로다 — 오른쪽 끝에서는 아직 는다', (() => { const at = axis(); scrollTo(320 + at - scrollEl.clientWidth); return axis() > at; })(), String(axis()));
+		check('늘린 만큼은 저장하지 않는다(보는 자리)', Object.keys(config.stored).every((key) => !/head|tail|screen|step/i.test(key)), Object.keys(config.stored).join(','));
+		view.unload();
+	}
+
+	console.log('\n[53f] 숨은 칸(폭 0)에서 다시 그려도 축 원점·길이와 판 띠가 그대로다 (교차 검토 지적 2)');
+	resetStubs();
+	{
+		/*
+		 * 코어는 안 보이는 탭을 `display: none` 으로 감추고(폭 0) 그 동안에도 링크 알림 같은 길로 다시 그려진다. 앞뒤 한 폭이 트랙 폭에서
+		 * 나와, 폭 0 이면 원점이 한 폭 뒤로 갔다 — 크로미움은 다시 보일 때 옛 스크롤을 되살려 날짜 트랙이 한 폭 밀린 채 굳었다.
+		 * 숨은 칸은 판 넘침도 0 으로 읽어 띠가 사라지고 판 밀기가 풀렸다. 보일 때의 다시 재기는 실브라우저 `timeline-hidden-redraw`.
+		 */
+		const isoFromToday = (n) => { const at = todayDate(); at.setDate(at.getDate() + n); return isoOf(at); };
+		const laidOut = (el) => { const scrollEl = el.find('bases-plus-timeline'); scrollEl.clientWidth = 320 + 640; scrollEl.scrollLeft = 0; };
+		const { view, containerEl } = await mountTimeline([tlEntry('Note A', isoFromToday(-30), isoFromToday(-28))], null, { beforeRender: laidOut });
+		const scrollEl = containerEl.find('bases-plus-timeline');
+		const strip = containerEl.find('bases-plus-tl-pane-scroll');
+		const cols = containerEl.find('bases-plus-tl-corner-cols');
+		cols.clientWidth = 200;
+		cols.children.filter((el) => el.hasClass('bases-plus-th')).forEach((el) => { el.offsetWidth = 150; });
+		view.onDataUpdated();
+		strip.scrollLeft = 30;
+		strip.dispatch('scroll');
+		const shown = () => ({
+			today: scrollEl.style['--bases-plus-tl-today-left'],
+			axis: scrollEl.style['--bases-plus-tl-axis-width'],
+			pane: scrollEl.style['--bases-plus-tl-pane-scroll'],
+			strip: !isHidden(strip),
+		});
+		const before = shown();
+		check('(전제) 판이 넘쳐 띠가 서고 30px 밀렸다', before.strip && before.pane === '30px', JSON.stringify(before));
+
+		scrollEl.clientWidth = 0;
+		cols.clientWidth = 0;
+		cols.children.forEach((el) => { el.offsetWidth = 0; });
+		view.onDataUpdated();
+		const hidden = shown();
+		check('숨은 칸에서 다시 그려도 원점(오늘 자리)이 그대로다', hidden.today === before.today, `${before.today} -> ${hidden.today}`);
+		check('숨은 칸에서 다시 그려도 축 길이가 그대로다(앞뒤 한 폭을 마지막으로 보인 폭으로 센다)', hidden.axis === before.axis, `${before.axis} -> ${hidden.axis}`);
+		check('숨은 칸에서 다시 그려도 띠와 판 밀기가 그대로다', hidden.strip && hidden.pane === '30px', JSON.stringify(hidden));
+
+		// 보이는 좁은 칸(트랙 0 — 판이 뷰보다 넓다)은 숨은 칸이 아니다 — 그 폭 그대로 센다(늘리지 않는 막기가 기댄다).
+		scrollEl.clientWidth = 300;
+		view.onDataUpdated();
+		check('(그대로) 보이는 좁은 칸은 그 폭으로 센다 — 앞 한 폭이 빠진다', scrollEl.style['--bases-plus-tl-today-left'] !== before.today, `${before.today} -> ${scrollEl.style['--bases-plus-tl-today-left']}`);
+		view.unload();
+	}
+
+	console.log('\n[53g] 같은 base 의 같은 종류 뷰 둘 사이를 오가면 처음 여는 것으로 친다 — 오늘에서, 늘린 횟수 처음으로 (교차 검토 지적 3)');
+	resetStubs();
+	{
+		/*
+		 * 코어는 뷰 종류가 같으면 인스턴스를 그대로 두고 config 만 갈아 끼운다(1.15.0 app.js 오프셋 2231575 `update`). 그린 뷰 이름(공개
+		 * `config.name`)이 바뀌면 처음 여는 것으로 친다. 이름이 같은 다시 그리기는 보던 자리다.
+		 */
+		const isoFromToday = (n) => { const at = todayDate(); at.setDate(at.getDate() + n); return isoOf(at); };
+		const laidOut = (el) => { const scrollEl = el.find('bases-plus-timeline'); scrollEl.clientWidth = 320 + 640; scrollEl.scrollLeft = 0; };
+		const { view, containerEl, config } = await mountTimeline([tlEntry('Note A', isoFromToday(-120), isoFromToday(-118))], null, { beforeRender: laidOut });
+		const scrollEl = containerEl.find('bases-plus-timeline');
+		const todayAt = () => parseFloat(scrollEl.style['--bases-plus-tl-today-left']);
+		const axis = () => Math.round(parseFloat(scrollEl.style['--bases-plus-tl-axis-width']));
+		config.name = '타임라인 1';
+		view.onDataUpdated();
+
+		// 첫 뷰에서 왼쪽 끝까지 밀어 앞을 한 번 늘리고, 보던 자리를 오늘에서 떼어 둔다.
+		const bare = axis();
+		scrollEl.scrollWidth = 320 + axis();
+		scrollEl.scrollLeft = 0;
+		scrollEl.dispatch('scroll');
+		check('(전제) 첫 뷰에서 앞을 한 번 늘렸다', axis() - bare === 640, `${bare} -> ${axis()}`);
+		scrollEl.scrollLeft = 1000;
+		view.onDataUpdated();
+		check('(전제) 이름이 같은 다시 그리기는 보던 자리다', scrollEl.scrollLeft === 1000, String(scrollEl.scrollLeft));
+
+		// 둘째 뷰로 — 코어처럼 같은 인스턴스에 다른 config(다른 이름)를 넣고 다시 그린다.
+		const second = makeConfig({ stored: { startDate: 'note.start', endDate: 'note.end' } });
+		second.name = '타임라인 2';
+		view.config = second;
+		view.onDataUpdated();
+		check('같은 종류 둘째 뷰로 오면 오늘에서 연다', scrollEl.scrollLeft === todayAt() - 320, `${scrollEl.scrollLeft} / 오늘 ${todayAt()}`);
+		check('늘린 횟수는 처음으로 돌아온다(축이 처음 길이)', axis() === bare, `${bare} / ${axis()}`);
+		scrollEl.scrollLeft = 800;
+		view.onDataUpdated();
+		check('그 뒤 같은 뷰의 다시 그리기는 보던 자리다', scrollEl.scrollLeft === 800, String(scrollEl.scrollLeft));
+
+		view.config = config;
+		view.onDataUpdated();
+		check('첫 뷰로 돌아와도 처음 여는 것이다(오늘에서)', scrollEl.scrollLeft === todayAt() - 320, `${scrollEl.scrollLeft} / 오늘 ${todayAt()}`);
 		view.unload();
 	}
 
@@ -3961,27 +4643,38 @@ async function calendarTests() {
 		check('요일 머리가 7칸이다', containerEl.findAll('bases-plus-cal-weekday').length === 7);
 		check('주마다 배경 칸이 7개다', calWeeks(containerEl).every((el) => calDayBgs(el).length === 7));
 		check('주마다 날짜 줄이 7개다', calWeeks(containerEl).every((el) => calHeads(el).length === 7));
-		check('배경 칸이 줄 전체를 덮는다', calDayBgs(calWeeks(containerEl)[0])[0].style.gridRow === '1 / -1');
+		// 줄 전체(`grid-row: 1 / -1`)는 고정 값이라 클래스가 준다 — 인라인에는 칸마다 다른 열만 선다(공식 lint).
+		// 클래스가 실제로 줄 전체를 덮는지는 실브라우저 `lint-style-classes` 가 계산된 값으로 본다.
+		check('배경 칸이 줄 전체를 덮는다(클래스 규칙)', calDayBgs(calWeeks(containerEl)[0])[0].style.gridRow === undefined || calDayBgs(calWeeks(containerEl)[0])[0].style.gridRow === '',
+			String(calDayBgs(calWeeks(containerEl)[0])[0].style.gridRow));
+		check('styles.css 의 배경 칸·날짜 줄 규칙이 줄을 정한다', /\.bases-plus-cal-day \{[^}]*grid-row: 1 \/ -1;/.test(readStyles()) && /\.bases-plus-cal-dayhead \{[^}]*grid-row: 1;/.test(readStyles()));
 		check('이동 버튼이 표 페이저 버튼 어휘다', containerEl.find('bases-plus-cal-nav').findAll('bases-plus-pager-button').length === 2);
 		check('오늘 버튼이 확정분 문구 버튼 어휘다', !!containerEl.find('bases-plus-cal-today').hasClass('bases-plus-group-more'));
 		check('월·주 세그먼트가 둘이다', containerEl.findAll('bases-plus-cal-mode').length === 2);
 		check('그룹·페이징 요소가 없다',
 			containerEl.findAll('bases-plus-group-heading').length === 0 && containerEl.findAll('bases-plus-footer').length === 0);
 
-		const options = registration.options(makeConfig());
+		const options = flatOptions(registration.options(makeConfig()));
 		check(
-			// 진행중 막대 옵션 둘은 날짜 옆에 온다(1.1 달력-6) — 막대 길이를 정하는 값이라 같은 묶음이다.
-			'옵션 순서가 명세 F + 1·2차 요청 그대로다',
+			// 1.2 요구 29 — 날짜 둘·열기 방식은 묶지 않고, 나머지는 묶음 차례(표시·항목·편집·태스크·진행중)로 선다.
+			// 태스크 칩의 노트 이름(1.2 요구 28)은 `Items shown` 바로 뒤 — 태스크를 보일 때만 뜻이 있는 옵션이다.
+			'옵션 순서가 명세 F 그대로다(묶음을 편 차례)',
 			options.map((o) => o.key).join(',') ===
-				'startDate,endDate,inProgressProperty,inProgressValue,calendarView,itemsPerDay,weekStart,wrapItems,showTasks,colorBy,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,openMode',
+				'startDate,endDate,openMode,calendarView,itemsPerDay,weekStart,colorBy,wrapItems,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,showTasks,taskNoteName,inProgressProperty,inProgressValue',
 			options.map((o) => o.key).join(',')
 		);
 		check('날짜 속성 둘이 맨 위다', options[0].type === 'property' && options[1].type === 'property');
 		check('날짜가 될 수 없는 속성은 뺀다', options[0].filter('note.priority') === false && options[0].filter('note.start') === true);
 		check('등록 위젯이 없는 파일 날짜는 남긴다', options[0].filter('file.ctime') === true);
 		const optionOf = (key) => options.find((o) => o.key === key);
-		// 1.1 달력-5 로 제목 앞자리가 일반화됐다 — 체크박스 전용 필터가 없어졌고 아무 속성이나 받는다.
-		check('제목 앞자리는 아무 속성이나 받는다', optionOf('checkboxProperty').filter === undefined);
+		// 1.1 달력-5 로 제목 앞자리가 일반화됐다 — 체크박스 전용 필터가 없어졌다.
+		// 타입은 거르지 않는다 — 글·체크박스 어느 노트 속성이나 받는다. 노트 속성이 아닌 것만 뺀다(1.2 D21 — 알약은 그 자리에 쓴다).
+		// 필터가 없는 번들(대조 실행)에서도 던지지 않고 실패로 남게 null 을 낸다.
+		const pillPicks = (key) => ['note.status', 'note.완료', 'note.due', 'file.folder', 'file.ctime', 'formula.score'].map((p) => (optionOf(key).filter ? optionOf(key).filter(p) : null));
+		check('제목 앞자리는 노트 속성이면 타입을 가리지 않고 받는다', JSON.stringify(pillPicks('checkboxProperty').slice(0, 3)) === '[true,true,true]', JSON.stringify(pillPicks('checkboxProperty')));
+		check('제목 앞자리·값 알약은 파일 속성·수식을 목록에 안 낸다 (1.2 D21)',
+			JSON.stringify(pillPicks('checkboxProperty').slice(3)) === '[false,false,false]' && JSON.stringify(pillPicks('listProperty')) === '[true,true,true,false,false,false]',
+			JSON.stringify({ checkbox: pillPicks('checkboxProperty'), list: pillPicks('listProperty') }));
 		// 색 규칙은 타임라인과 **같은 키**를 쓴다 — 한 base 에서 같은 값이 두 색이면 안 된다(2차 8번).
 		check('Color by 가 타임라인과 같은 키다', !!optionOf('colorBy'));
 		check('속성 표시 방식이 두 선택지다',
@@ -4198,7 +4891,10 @@ async function calendarTests() {
 		check('완료·취소 글리프가 갈린다',
 			taskOf('코워크 이관').taskEl.find('bases-plus-cal-check').text === '☑' &&
 			taskOf('취소된 일').taskEl.find('bases-plus-cal-check').text === '☒');
-		check('하루짜리와 태스크는 이름순으로 섞인다', texts.join(',') === texts.slice().sort((a, b) => a.localeCompare(b)).join(','), texts.join(','));
+		// 할 일이 위, 끝난 것(완료·취소)이 아래다(1.2 요구 27). 각 묶음 안은 이름순이다.
+		const byName = (list) => list.slice().sort((a, b) => a.localeCompare(b));
+		check('할 일이 위, 끝난 것이 아래 — 각 묶음 안은 이름순이다 (1.2 요구 27)',
+			texts.join(',') === byName(['측정 기준 정리']).concat(byName(['코워크 이관', '취소된 일'])).join(','), texts.join(','));
 		check('기한 없는 태스크는 안 나온다', texts.indexOf('기한 없는 일') === -1);
 		check('dataview 형식은 안 잡힌다(알려진 한계)', texts.every((text) => text.indexOf('dataview') === -1));
 		check('설명에서 이모지·날짜를 뗀다', texts.indexOf('코워크 이관') !== -1, texts.join(','));
@@ -4405,13 +5101,15 @@ async function calendarTests() {
 		check('체크박스를 누르면 프론트매터가 바뀐다', frontmatter[entry.file.path]?.완료 === true, JSON.stringify(frontmatter));
 
 		pillEl.dispatch('click');
-		const menu = Menu.instances[Menu.instances.length - 1];
+		const menu = valuePicker();
 		check('값을 누르면 후보가 메뉴로 뜬다', !!menu && menu.items.length >= 1, String(menu && menu.items.length));
 		check('지금 값에 표시가 있다', menu.items.some((item) => item.title === '진행중' && item.checked === true));
 
-		menu.items[0].click();
+		// 1.2 팀 결정 3 — 메뉴 맨 위가 새 값 칸이다. 지금 값을 다시 고르면 쓰지 않으므로 새 값을 쳐서 확인한다.
+		menu.type('대기');
+		menu.key('Enter');
 		await wait();
-		check('메뉴에서 고르면 프론트매터가 바뀐다', frontmatter[entry.file.path]?.status === '진행중', JSON.stringify(frontmatter));
+		check('메뉴에서 고르면 프론트매터가 바뀐다', frontmatter[entry.file.path]?.status === '대기', JSON.stringify(frontmatter));
 
 		// 옵션을 안 고르면 칩은 이름만 갖는다 — 최소 골격이라 조건부로만 선다.
 		view.config.set('checkboxProperty', null);
@@ -4552,8 +5250,9 @@ async function calendarTests() {
 		const rows = () => itemsOn(containerEl, at)[0].el.findAll('bases-plus-cal-item-prop').filter((el) => !isHidden(el));
 		const rowFor = (name) => rows().find((el) => el.find('bases-plus-cal-prop-name').text === name);
 
-		check('고칠 수 있는 줄에만 표식이 붙는다',
-			rowFor('due').hasClass('is-editable') && rowFor('완료').hasClass('is-editable') && !rowFor('priority').hasClass('is-editable'),
+		// 1.2 요구 12(팀 결정 3) — 글·숫자 줄도 그 자리에서 고친다. 1.1 까지는 숫자·글 줄에 표식이 없었다.
+		check('노트 속성 줄은 글·숫자까지 전부 고치는 줄이다 (1.2 요구 12)',
+			['status', 'due', '완료', 'priority'].every((name) => rowFor(name).hasClass('is-editable')),
 			rows().map((el) => `${el.find('bases-plus-cal-prop-name').text}:${el.hasClass('is-editable')}`).join(' '));
 
 		rowFor('완료').find('bases-plus-cal-prop-value').dispatch('click');
@@ -5306,22 +6005,30 @@ async function graphTests() {
 	resetStubs();
 	{
 		const { view, registration, config } = await mountGraph([gEntry('Note A', '2026-08-01', 40)]);
-		const options = registration.options(config);
+		const grouped = registration.options(config);
+		const options = flatOptions(grouped);
 
 		// 2026-08-28 개정 — y 범위 셋과 높이 하나가 붙어 열 줄이 됐다(1.1 그래프-1).
 		const keyAt = (key) => options.findIndex((o) => o.key === key);
+		const optionOf = (key) => options[keyAt(key)] || {};
 
 		check('열 줄', options.length === 10, String(options.length));
-		check('순서가 명세 그대로', options.map((o) => o.key).join('|') === 'xProperty|xWindow|yUnits|yRange|yMin|yMax|plotHeight|showDots|missingValues|openMode', options.map((o) => o.key).join('|'));
-		check('이름이 명세 그대로', options.map((o) => o.displayName).join('|') === 'X property|X window|Units|Y range|Y min|Y max|Plot height|Show dots|Missing values|Open points with', options.map((o) => o.displayName).join('|'));
+		/*
+		 * 1.2 3차 — 묶음에 나눠 담았다. 묶지 않는 칸은 X 속성(정하지 않으면 빈 화면)과 열기 방식(다른 네 뷰와 같은 자리)이다.
+		 * `Display` 는 보이는 구간·높이·선 그리기, `Y axis` 는 세로축 범위와 단위다.
+		 */
+		const shape = grouped.map((o) => (o.type === 'group' ? `[${o.displayName}]` : o.key)).join(',');
+		check('최상위 모양이 명세 그대로', shape === 'xProperty,openMode,[Display],[Y axis]', shape);
+		check('순서가 명세 그대로', options.map((o) => o.key).join('|') === 'xProperty|openMode|xWindow|plotHeight|showDots|missingValues|yUnits|yRange|yMin|yMax', options.map((o) => o.key).join('|'));
+		check('이름이 명세 그대로', options.map((o) => o.displayName).join('|') === 'X property|Open points with|X window|Plot height|Show dots|Missing values|Units|Y range|Y min|Y max', options.map((o) => o.displayName).join('|'));
 		// y 속성 목록 옵션은 네이티브 속성 설정으로 대체됐다(마스터 요청 0812) — 손으로 적는 자리가 없어야 한다.
 		check('y 속성 옵션이 없다', options.every((o) => o.key !== 'yProperties'), options.map((o) => o.key).join('|'));
 		// 창은 값을 넣어야 생긴다 — 비면 전체라 지금까지의 화면 그대로다(골격 규약: 기본 = 현행).
-		check('창 옵션은 한 칸짜리 값', options[1].type === 'text' && options[1].placeholder === 'All', String(options[1].placeholder));
-		check('Units 는 한 줄에 하나', options[2].type === 'multitext');
-		check('Show dots 기본은 Auto', options[keyAt('showDots')].default === 'auto' && Object.keys(options[keyAt('showDots')].options).join('|') === 'always|hover|auto');
-		check('Missing values 기본은 Break line', options[keyAt('missingValues')].default === 'break' && options[keyAt('missingValues')].options.break === 'Break line');
-		check('열기 방식은 표·달력과 같은 키', options[9].key === 'openMode' && options[9].default === 'modal');
+		check('창 옵션은 한 칸짜리 값', optionOf('xWindow').type === 'text' && optionOf('xWindow').placeholder === 'All', String(optionOf('xWindow').placeholder));
+		check('Units 는 한 줄에 하나', optionOf('yUnits').type === 'multitext');
+		check('Show dots 기본은 Auto', optionOf('showDots').default === 'auto' && Object.keys(optionOf('showDots').options).join('|') === 'always|hover|auto');
+		check('Missing values 기본은 Break line', optionOf('missingValues').default === 'break' && optionOf('missingValues').options.break === 'Break line');
+		check('열기 방식은 표·달력과 같은 키', optionOf('openMode').default === 'modal' && grouped[1].key === 'openMode');
 		view.unload();
 	}
 
@@ -5936,12 +6643,13 @@ async function bundle4CalendarTests() {
 		check('제목 앞자리가 제목보다 앞이다', leadEl.parent.children.indexOf(leadEl) < leadEl.parent.children.indexOf(slot.el.find('bases-plus-cal-item-text')));
 
 		leadEl.dispatch('click');
-		const menu = Menu.instances[Menu.instances.length - 1];
+		const menu = valuePicker();
 		check('누르면 값 메뉴가 뜬다', !!menu && menu.items.length >= 1);
 
+		menu.type('대기');
 		menu.items[0].click();
 		await wait();
-		check('고른 값이 그 속성에 써진다', frontmatter[entry.file.path]?.status === '진행중', JSON.stringify(frontmatter));
+		check('고른 값이 그 속성에 써진다', frontmatter[entry.file.path]?.status === '대기', JSON.stringify(frontmatter));
 		view.unload();
 	}
 
@@ -6055,7 +6763,8 @@ async function bundle4CalendarTests() {
 	{
 		const { view, containerEl } = await mountCalendar([calEntry('Note A', isoOf(dayOfMonth(10)))], {});
 		const toolsEl = containerEl.find('bases-plus-cal-tools');
-		const order = toolsEl.children.map((el) => Array.from(el.classes)[0]);
+		// 지난 미완료 버튼(1.2 요구 30)은 태스크를 안 보이면 감춰진다 — 보이는 것만 센다.
+		const order = toolsEl.children.filter((el) => !isHidden(el)).map((el) => Array.from(el.classes)[0]);
 
 		check('년월이 오른쪽 묶음 안이다', containerEl.find('bases-plus-cal-period').parent === toolsEl);
 		check('이동 버튼도 같은 묶음이다', containerEl.find('bases-plus-cal-nav').parent === toolsEl);
@@ -6070,7 +6779,7 @@ async function bundle4CalendarTests() {
 	{
 		const { app } = makeApp('visible', null, CAL_TYPES);
 		const calendar = await mountCalendar([calEntry('Note A', isoOf(dayOfMonth(10)))], {});
-		const options = calendar.registration.options(makeConfig());
+		const options = flatOptions(calendar.registration.options(makeConfig()));
 		const optionOf = (key) => options.find((option) => option.key === key);
 
 		check('보이는 항목이 3택이다', Object.keys(optionOf('showTasks').options).join('|') === 'files|tasks|both', Object.keys(optionOf('showTasks').options).join('|'));
@@ -6079,13 +6788,502 @@ async function bundle4CalendarTests() {
 		check('진행중 값 칸에 자리표시자가 있다', optionOf('inProgressValue').placeholder === 'In progress');
 
 		const timeline = await mountTimeline([tlEntry('Note A', '2026-08-10')]);
-		const timelineKeys = timeline.registration.options(makeConfig()).map((option) => option.key);
+		const timelineKeys = flatOptions(timeline.registration.options(makeConfig())).map((option) => option.key);
 
 		// 같은 base 에서 두 뷰가 같은 항목을 다른 길이로 그리면 안 된다 — 그래서 키가 같아야 한다.
 		check('진행중 키를 타임라인도 그대로 쓴다', timelineKeys.indexOf('inProgressProperty') !== -1 && timelineKeys.indexOf('inProgressValue') !== -1, timelineKeys.join(','));
 		check('앱 스텁이 살아 있다', !!app);
 		calendar.view.unload();
 		timeline.view.unload();
+	}
+}
+
+// ── 1.2 달력 묶음 — 요구 26·27·28·30 과 확인 시트의 "제목을 잡고 옮기기" ─────────────────────
+/** 태스크 줄과 파일 여럿으로 달력을 띄운다. 본문·메타데이터 캐시를 함께 심어 자체 파서 경로를 태운다. */
+async function mountCalendar12(entries, lines, stored, hostIndex) {
+	const host = entries[hostIndex || 0];
+	const mounted = await mountCalendar(entries, Object.assign({ showTasks: 'both', itemsPerDay: '8' }, stored));
+
+	mounted.app.vault.contents[host.file.path] = lines.join('\n');
+	mounted.app.metadataCache.caches[host.file.path] = {
+		listItems: lines.map((line, at) => ({ task: ' ', position: { start: { line: at } } })),
+	};
+
+	mounted.view.data = new BasesQueryResult(entries, CAL_PROPS);
+	mounted.view.onDataUpdated();
+	await new Promise((resolve) => setTimeout(resolve, 260));
+	layoutCalendar(mounted.containerEl);
+
+	return Object.assign({ host }, mounted);
+}
+
+const shiftDay = (date, n) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + n);
+/** 그 태스크 글자의 조각들(주마다 하나). */
+const taskPieces = (containerEl, text) =>
+	calWeeks(containerEl).flatMap((weekEl, weekIndex) =>
+		calSlots(weekEl)
+			.map((el) => ({ el, taskEl: calTaskEl(el), weekIndex, ...slotAt(el) }))
+			.filter((piece) => piece.taskEl && taskTextOf(piece) === text));
+
+async function calendarTaskSpanTests() {
+	console.log('\n[400] 1.2 요구 26 — 미완 태스크의 시작(🛫)부터 기한(📅)까지 막대');
+	resetStubs();
+	{
+		const tue = weekSafeFrom();
+		const { view, containerEl } = await mountCalendar12([calEntry('업무 노트', isoOf(dayOfMonth(2)))], [
+			`- [ ] 이어진 일 🛫 ${isoOf(tue)} 📅 ${isoOf(shiftDay(tue, 2))}`,
+			`- [x] 끝난 막대 🛫 ${isoOf(tue)} 📅 ${isoOf(shiftDay(tue, 2))} ✅ ${isoOf(shiftDay(tue, 1))}`,
+			`- [ ] 시작만 있는 일 🛫 ${isoOf(tue)}`,
+			`- [ ] 거꾸로 적은 일 🛫 ${isoOf(shiftDay(tue, 2))} 📅 ${isoOf(tue)}`,
+		]);
+
+		const bar = taskPieces(containerEl, '이어진 일');
+		check('시작부터 기한까지 한 요소가 걸친다', bar.length === 1 && bar[0].to - bar[0].from === 2, JSON.stringify(bar.map((p) => [p.from, p.to])));
+		check('막대 표식이 붙는다', bar.length === 1 && bar[0].taskEl.hasClass('is-span'));
+		check('완료 태스크는 시작이 있어도 완료일 칸 하나다(마스터 답 12 ⓐ)',
+			tasksOn(containerEl, shiftDay(tue, 1)).indexOf('끝난 막대') !== -1 && taskPieces(containerEl, '끝난 막대').every((p) => p.from === p.to && !p.taskEl.hasClass('is-span')));
+		check('시작만 있고 기한이 없으면 안 그린다', taskPieces(containerEl, '시작만 있는 일').length === 0);
+		check('시작이 기한보다 늦으면 기한 칸 하나다', tasksOn(containerEl, tue).indexOf('거꾸로 적은 일') !== -1 && taskPieces(containerEl, '거꾸로 적은 일').every((p) => p.from === p.to));
+		check('하루짜리 태스크에는 막대 표식이 없다', taskPieces(containerEl, '거꾸로 적은 일').every((p) => !p.taskEl.hasClass('is-span')));
+		// 손잡이는 파일 칩 안에 있다 — 태스크 줄에서는 칩째 감춰져 잡을 것이 없다.
+		check('태스크 막대에는 끝단 손잡이가 없다(팀 결정 9)', bar.length === 1 && calItemEl(bar[0].el) === null);
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 주 경계를 넘는 막대 — 두 조각이고 끊긴 쪽이 각지다.
+		const tue = weekSafeFrom();
+		const { view, containerEl } = await mountCalendar12([calEntry('업무 노트', isoOf(dayOfMonth(2)))], [
+			`- [ ] 두 주 걸친 일 🛫 ${isoOf(tue)} 📅 ${isoOf(shiftDay(tue, 7))}`,
+		]);
+		const pieces = taskPieces(containerEl, '두 주 걸친 일');
+		check('주 경계에서 두 조각이 된다', pieces.length === 2, String(pieces.length));
+		check('앞 조각은 끝이, 뒤 조각은 시작이 끊겼다',
+			pieces.length === 2 && pieces[0].taskEl.hasClass('is-clipped-end') && !pieces[0].taskEl.hasClass('is-clipped-start') &&
+			pieces[1].taskEl.hasClass('is-clipped-start') && !pieces[1].taskEl.hasClass('is-clipped-end'));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// Tasks 캐시 경로 — 실물(8.6.0)은 날짜를 **프로토타입 getter** 로 준다. 평범한 객체보다 엄격한 형상으로 흉내 낸다.
+		const tue = weekSafeFrom();
+		const entry = calEntry('업무 노트', isoOf(dayOfMonth(2)));
+		const made = makeApp('visible', null, CAL_TYPES);
+		const moment = (date) => ({ format: () => isoOf(date) });
+		class PluginTask {
+			constructor(description, symbol, start, due, line) {
+				this.description = description;
+				this.status = { symbol };
+				this._startDate = start;
+				this._dueDate = due;
+				this.taskLocation = { path: entry.file.path, lineNumber: line };
+			}
+			get startDate() { return this._startDate ? moment(this._startDate) : null; }
+			get dueDate() { return this._dueDate ? moment(this._dueDate) : null; }
+			get doneDate() { return null; }
+			get cancelledDate() { return null; }
+		}
+		made.app.workspace.on('obsidian-tasks-plugin:request-cache-update', (callback) => {
+			callback({ tasks: [new PluginTask('Tasks 가 준 막대', ' ', tue, shiftDay(tue, 2), 3)], state: 'Warm' });
+		});
+		const exported = require(BUNDLE);
+		const PluginClass = exported.default || exported;
+		const plugin = new PluginClass(made.app, { id: 'bases-plus' });
+		await plugin.onload();
+		const registration = plugin.basesViews.find((item) => item.id === 'bases-plus-calendar').registration;
+		const containerEl = new FakeEl('div', 'bases-view');
+		const view = registration.factory({ app: made.app }, containerEl);
+		view.config = makeConfig({ stored: { startDate: 'note.start', endDate: 'note.end', showTasks: 'both' } });
+		view.allProperties = CAL_PROPS;
+		view.data = new BasesQueryResult([entry], CAL_PROPS);
+		made.app.vault.files[entry.file.path] = entry.file;
+		view.onDataUpdated();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+
+		const bar = taskPieces(containerEl, 'Tasks 가 준 막대');
+		check('Tasks 캐시의 시작일(getter)로도 막대가 선다', bar.length === 1 && bar[0].to - bar[0].from === 2, JSON.stringify(bar.map((p) => [p.from, p.to])));
+		view.unload();
+	}
+
+}
+
+async function calendarDoneOrderTests() {
+	console.log('\n[401] 1.2 요구 27 — 할 일이 위, 끝난 것이 아래 · 이어진 막대는 끊기지 않는다');
+	resetStubs();
+	{
+		const tue = weekSafeFrom();
+		const wed = shiftDay(tue, 1);
+		const thu = shiftDay(tue, 2);
+		const later = shiftDay(tue, 14);
+		/*
+		 * 목요일 — 앞 막대(화–수)가 0 줄, 뒤 막대(수–목)가 1 줄을 잡아 **목요일 0 줄이 비어 있다**. 할 일만 아래로 보내는 규칙이
+		 * 없으면 끝난 파일이 그 빈 줄로 올라가 할 일 막대 위에 선다(바닥 규칙을 지우면 이 검사가 뒤집힌다 — 대조 실행으로 확인).
+		 * 둘째 칸(later)은 이름순이면 끝난 파일이 위로 오는 자리다.
+		 */
+		const entries = [
+			calEntry('업무 노트', isoOf(dayOfMonth(2))),
+			calEntry('가 끝난 노트', isoOf(thu), null, '진행중', true),
+			calEntry('가 끝난 노트 둘', isoOf(later), null, '진행중', true),
+			calEntry('하 남은 노트 둘', isoOf(later), null, '진행중', false),
+		];
+		const { view, containerEl } = await mountCalendar12(entries, [
+			`- [ ] 앞 막대 🛫 ${isoOf(tue)} 📅 ${isoOf(wed)}`,
+			`- [ ] 뒤 막대 🛫 ${isoOf(wed)} 📅 ${isoOf(thu)}`,
+			`- [x] 가 끝난 일 📅 ${isoOf(thu)}`,
+		], { checkboxProperty: 'note.완료' });
+
+		const laneOn = (date, pred) => { const found = itemsOn(containerEl, date).find(pred); return found ? found.lane : -1; };
+		const doneFile = laneOn(thu, (slot) => itemTextOf(slot) === '가 끝난 노트');
+		const doneTask = laneOn(thu, (slot) => taskTextOf(slot) === '가 끝난 일');
+		const backBar = laneOn(thu, (slot) => taskTextOf(slot) === '뒤 막대');
+		const doneLater = laneOn(later, (slot) => itemTextOf(slot) === '가 끝난 노트 둘');
+		const openLater = laneOn(later, (slot) => itemTextOf(slot) === '하 남은 노트 둘');
+		check('(전제) 항목이 다 선다', [doneFile, doneTask, backBar, doneLater, openLater].every((lane) => lane >= 0), JSON.stringify({ doneFile, doneTask, backBar, doneLater, openLater }));
+		check('(전제) 목요일 0 줄은 할 일이 비워 둔 자리다', backBar === 1, String(backBar));
+		check('남은 파일이 끝난 파일보다 위다 — 이름순과 반대여도', openLater < doneLater, `${openLater} / ${doneLater}`);
+		check('끝난 것은 할 일 막대보다도 아래다 — 막대가 남긴 빈 줄에 끼어 올라가지 않는다', doneFile > backBar && doneTask > backBar, JSON.stringify({ backBar, doneFile, doneTask }));
+		check('끝난 묶음 안에서도 파일이 먼저다', doneFile < doneTask, `${doneFile} / ${doneTask}`);
+		const back = taskPieces(containerEl, '뒤 막대');
+		check('차례를 바꿔도 막대는 한 요소로 이어진다', back.length === 1 && back[0].to - back[0].from === 1);
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// `Before title` 이 체크박스가 아니면 파일은 전부 할 일이다(마스터 답 13 ⓐ) — 이름순 그대로.
+		const at = dayOfMonth(14);
+		const entries = [calEntry('나 노트', isoOf(at), null, '진행중', true), calEntry('가 노트', isoOf(at), null, '진행중', false)];
+		const { view, containerEl } = await mountCalendar(entries, { checkboxProperty: 'note.status' });
+		const names = itemsOn(containerEl, at).sort((a, b) => a.lane - b.lane).map(itemTextOf);
+		check('제목 앞이 체크박스가 아니면 파일 차례는 이름순 그대로다', names.join(',') === '가 노트,나 노트', names.join(','));
+		view.unload();
+	}
+
+}
+
+async function calendarTaskNoteTests() {
+	console.log('\n[402] 1.2 요구 28 — 태스크 칩에 노트 이름(옵션, 기본 끔)');
+	resetStubs();
+	{
+		const at = dayOfMonth(14);
+		const line = `- [ ] 할 일 하나 📅 ${isoOf(at)}`;
+		const off = await mountCalendar12([calEntry('업무 노트', isoOf(dayOfMonth(2)))], [line]);
+		const offTask = itemsOn(off.containerEl, at).find((slot) => slot.taskEl);
+		check('기본은 노트 이름이 없다(지금 화면)', !!offTask && isHidden(offTask.taskEl.find('bases-plus-cal-task-note')));
+		off.view.unload();
+
+		resetStubs();
+		const on = await mountCalendar12([calEntry('업무 노트', isoOf(dayOfMonth(2)))], [line], { taskNoteName: true });
+		const onTask = itemsOn(on.containerEl, at).find((slot) => slot.taskEl);
+		const noteEl = onTask && onTask.taskEl.find('bases-plus-cal-task-note');
+		check('켜면 그 태스크가 든 노트 이름이 붙는다', !!noteEl && !isHidden(noteEl) && noteEl.text === '업무 노트', noteEl && noteEl.text);
+		check('할 일 글은 그대로다', taskTextOf(onTask) === '할 일 하나');
+
+		const options = flatOptions(on.registration.options(makeConfig({ stored: { showTasks: 'files' } })));
+		const option = options.find((o) => o.key === 'taskNoteName');
+		check('옵션 기본값은 끔이다', !!option && option.type === 'toggle' && option.default === false);
+		check('파일만 보일 때는 옵션이 감춰진다', !!option && option.shouldHide() === true);
+		const shown = flatOptions(on.registration.options(makeConfig({ stored: { showTasks: 'both' } }))).find((o) => o.key === 'taskNoteName');
+		check('태스크를 보일 때는 옵션이 보인다', !!shown && shown.shouldHide() === false);
+		const legacy = flatOptions(on.registration.options(makeConfig({ stored: { showTasks: true } }))).find((o) => o.key === 'taskNoteName');
+		check('예전 토글의 켬(true)도 태스크를 보이는 것으로 읽는다', !!legacy && legacy.shouldHide() === false);
+		on.view.unload();
+	}
+
+}
+
+async function calendarOverdueTests() {
+	console.log('\n[403] 1.2 요구 30 — 지난 미완료 태스크 점 버튼과 목록');
+	resetStubs();
+	{
+		const today = todayDate();
+		const files = await mountCalendar([calEntry('Note A', isoOf(dayOfMonth(10)))], {});
+		const filesButton = files.containerEl.find('bases-plus-cal-overdue');
+		check('파일만 보일 때는 버튼이 감춰진다', !!filesButton && isHidden(filesButton));
+		files.view.unload();
+
+		resetStubs();
+		const entries = [calEntry('업무 노트', isoOf(dayOfMonth(2))), calEntry('다른 노트', isoOf(dayOfMonth(3)))];
+		const mounted = await mountCalendar12(entries, [
+			`- [ ] 어제 기한 📅 ${isoOf(shiftDay(today, -1))}`,
+			`- [ ] 오늘 기한 📅 ${isoOf(today)}`,
+			`- [x] 끝낸 지난 일 📅 ${isoOf(shiftDay(today, -3))} ✅ ${isoOf(shiftDay(today, -2))}`,
+			`- [-] 취소한 지난 일 📅 ${isoOf(shiftDay(today, -5))}`,
+			`- [ ] 지난달 막대 🛫 ${isoOf(shiftDay(today, -40))} 📅 ${isoOf(shiftDay(today, -35))}`,
+		], { openMode: 'tab' });
+		const button = mounted.containerEl.find('bases-plus-cal-overdue');
+		check('태스크를 보이면 버튼이 선다', !!button && !isHidden(button));
+		check('지난 미완료가 있으면 점이 붙는다', !!button && button.hasClass('has-overdue'));
+		check('툴팁에 개수가 실린다', !!button && button.attrs['aria-label'] === 'Overdue tasks (2)', button && button.attrs['aria-label']);
+		check('오른쪽 묶음 맨 끝이다', mounted.containerEl.find('bases-plus-cal-tools').children.slice(-1)[0] === button);
+
+		const before = Modal.instances.length;
+		button.dispatch('click');
+		const modal = Modal.instances[Modal.instances.length - 1];
+		check('누르면 목록 창이 뜬다', Modal.instances.length === before + 1 && modal.isOpen);
+		const rows = modal.contentEl.findAll('bases-plus-overdue-item');
+		const rowTexts = rows.map((row) => row.find('bases-plus-overdue-text').text);
+		check('목록은 지난 미완료 둘 — 오래된 것이 위다', rowTexts.join(',') === '지난달 막대,어제 기한', rowTexts.join(','));
+		check('줄마다 노트 이름이 있다', rows.every((row) => row.find('bases-plus-overdue-note').text === '업무 노트'));
+		rows[1].dispatch('click');
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		check('줄을 누르면 창이 닫히고 그 노트를 뷰의 열기 방식으로 연다',
+			!modal.isOpen && mounted.opened.tabs.length === 1 && mounted.opened.tabs[0].file.path === 'notes/업무 노트.md',
+			JSON.stringify(mounted.opened.tabs));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		const today = todayDate();
+		const mounted = await mountCalendar12([calEntry('업무 노트', isoOf(dayOfMonth(2)))], [
+			`- [ ] 오늘 기한 📅 ${isoOf(today)}`,
+		]);
+		const button = mounted.containerEl.find('bases-plus-cal-overdue');
+		check('지난 미완료가 없으면 점이 없다', !!button && !isHidden(button) && !button.hasClass('has-overdue'));
+		button.dispatch('click');
+		const modal = Modal.instances[Modal.instances.length - 1];
+		check('비어 있으면 그렇다고 말한다', !!modal.contentEl.find('bases-plus-overdue-empty'));
+		mounted.view.unload();
+	}
+
+}
+
+async function calendarTitleMoveTests() {
+	console.log('\n[404] 확인 시트 요청 — 제목을 잡고 끌면 통째로 옮긴다');
+	resetStubs();
+	{
+		const tue = weekSafeFrom();
+		const entry = calEntry('옮길 일', isoOf(tue), isoOf(shiftDay(tue, 1)));
+		const { view, containerEl, frontmatter } = await mountCalendar([entry], {});
+		layoutCalendar(containerEl);
+		const rootEl = containerEl.find('bases-plus-view');
+		const title = itemsOn(containerEl, tue)[0].el.find('bases-plus-cal-item-text');
+
+		check('옮길 수 있는 제목은 손 모양 표식이다', title.hasClass('is-movable'));
+		title.dispatch('pointerdown', Object.assign({ button: 0, pointerId: 7, target: title }, pointOn(containerEl, tue)));
+		check('누르는 순간에는 캡처하지 않는다 — 클릭이 칩으로 가야 열린다', rootEl.captured === null);
+		dragTo(containerEl, shiftDay(tue, 2), 7);
+		check('날짜가 바뀌는 첫 이동에서 루트가 캡처한다', rootEl.captured === 7);
+		dropAt(containerEl, shiftDay(tue, 2), 7);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		const written = frontmatter[entry.file.path] || {};
+		check('시작이 옮긴 만큼 간다', written.start === isoOf(shiftDay(tue, 2)), JSON.stringify(written));
+		check('종료도 같은 만큼 간다', written.end === isoOf(shiftDay(tue, 3)), JSON.stringify(written));
+		check('놓으면 캡처가 풀린다', rootEl.captured === null);
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 누르고 떼기만 하면 클릭이다 — 노트가 열리고 아무것도 안 쓴다.
+		const at = dayOfMonth(10);
+		const entry = calEntry('누르기만', isoOf(at));
+		const { view, containerEl, frontmatter, opened } = await mountCalendar([entry], { openMode: 'tab' });
+		layoutCalendar(containerEl);
+		const slot = itemsOn(containerEl, at)[0];
+		const title = slot.el.find('bases-plus-cal-item-text');
+		title.dispatch('pointerdown', Object.assign({ button: 0, pointerId: 8, target: title }, pointOn(containerEl, at)));
+		dragTo(containerEl, at, 8);
+		dropAt(containerEl, at, 8);
+		slot.el.dispatch('click', { button: 0 });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		check('제목을 누르기만 하면 열린다', opened.tabs.length === 1, String(opened.tabs.length));
+		check('누르기만 하면 쓰지 않는다', frontmatter[entry.file.path] === undefined, JSON.stringify(frontmatter[entry.file.path]));
+		check('끌기가 남지 않는다', view.drag === null);
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 종료 값이 없는 하루짜리 — 시작만 쓴다. 정하지 않은 종료를 만들지 않는다.
+		const tue = weekSafeFrom();
+		const entry = calEntry('하루 일', isoOf(tue));
+		const { view, containerEl, frontmatter } = await mountCalendar([entry], {});
+		layoutCalendar(containerEl);
+		const title = itemsOn(containerEl, tue)[0].el.find('bases-plus-cal-item-text');
+		title.dispatch('pointerdown', Object.assign({ button: 0, pointerId: 9, target: title }, pointOn(containerEl, tue)));
+		dragTo(containerEl, shiftDay(tue, 1), 9);
+		dropAt(containerEl, shiftDay(tue, 1), 9);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		const written = frontmatter[entry.file.path] || {};
+		check('하루짜리는 시작만 옮긴다', written.start === isoOf(shiftDay(tue, 1)) && !('end' in written), JSON.stringify(written));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 주 경계에서 이어진 둘째 조각의 제목을 잡아도 같은 규칙 — 잡은 칸에서 간 만큼 민다.
+		const tue = weekSafeFrom();
+		const entry = calEntry('두 주 일', isoOf(tue), isoOf(shiftDay(tue, 7)));
+		const { view, containerEl, frontmatter } = await mountCalendar([entry], {});
+		layoutCalendar(containerEl);
+		const second = itemsOn(containerEl, shiftDay(tue, 7)).find((slot) => slot.itemEl);
+		const title = second.el.find('bases-plus-cal-item-text');
+		title.dispatch('pointerdown', Object.assign({ button: 0, pointerId: 10, target: title }, pointOn(containerEl, shiftDay(tue, 7))));
+		dragTo(containerEl, shiftDay(tue, 8), 10);
+		dropAt(containerEl, shiftDay(tue, 8), 10);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		const written = frontmatter[entry.file.path] || {};
+		check('이어진 조각을 잡아도 하루만큼 함께 민다', written.start === isoOf(shiftDay(tue, 1)) && written.end === isoOf(shiftDay(tue, 8)), JSON.stringify(written));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// Esc 로 멈추면 저장하지 않는다 · 뷰 밖에서 뗀 누름은 다시 들어와도 끌지 않는다.
+		const tue = weekSafeFrom();
+		const entry = calEntry('멈출 일', isoOf(tue), isoOf(shiftDay(tue, 1)));
+		const { view, containerEl, frontmatter } = await mountCalendar([entry], {});
+		layoutCalendar(containerEl);
+		const title = () => itemsOn(containerEl, tue)[0].el.find('bases-plus-cal-item-text');
+		const t1 = title();
+		t1.dispatch('pointerdown', Object.assign({ button: 0, pointerId: 11, target: t1 }, pointOn(containerEl, tue)));
+		dragTo(containerEl, shiftDay(tue, 2), 11);
+		document.listeners.filter((l) => l.type === 'keydown').forEach((l) => l.cb({ key: 'Escape', preventDefault() {} }));
+		dropAt(containerEl, shiftDay(tue, 2), 11);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		check('Esc 로 멈추면 쓰지 않는다', frontmatter[entry.file.path] === undefined, JSON.stringify(frontmatter[entry.file.path]));
+
+		const t2 = title();
+		t2.dispatch('pointerdown', Object.assign({ button: 0, pointerId: 12, target: t2 }, pointOn(containerEl, tue)));
+		const rootEl = containerEl.find('bases-plus-view');
+		rootEl.dispatch('pointermove', Object.assign({ pointerId: 12, target: rootEl, buttons: 0 }, pointOn(containerEl, shiftDay(tue, 2))));
+		check('버튼이 떨어진 이동이 오면 옮기기를 버린다(갇힌 끌기 없음)', view.drag === null && rootEl.captured === null);
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 시작이 노트 속성이 아니면 옮길 수 없다(D24) — 손 모양도 없고 눌러도 끌기가 안 선다.
+		const at = dayOfMonth(10);
+		const entry = makeEntry('A', { 'file.file': fileValue('A'), 'file.ctime': dateValue(isoOf(at)), 'note.status': textValue('진행중') });
+		const { view, containerEl } = await mountCalendar([entry], { startDate: 'file.ctime', endDate: '' });
+		layoutCalendar(containerEl);
+		const title = itemsOn(containerEl, at)[0].el.find('bases-plus-cal-item-text');
+		check('쓸 수 없는 시작이면 손 모양 표식이 없다', !title.hasClass('is-movable'));
+		title.dispatch('pointerdown', Object.assign({ button: 0, pointerId: 13, target: title }, pointOn(containerEl, at)));
+		check('눌러도 옮기기가 시작되지 않는다', view.drag === null);
+		view.unload();
+	}
+
+	console.log('\n[405] 제목 옮기기 보정 — 교차 검토 지적 1·2·3·6');
+	const grabTitleAt = (containerEl, date, pointerId, clientX) => {
+		const at = findDay(containerEl, date);
+		const slot = itemsOn(containerEl, date).find((s) => s.itemEl);
+		const title = slot.el.find('bases-plus-cal-item-text');
+		const point = pointOn(containerEl, date);
+		title.dispatch('pointerdown', { button: 0, pointerId, target: title, clientX: clientX === undefined ? point.clientX : clientX, clientY: point.clientY });
+		return { at, slot, title, y: point.clientY };
+	};
+	const moveRoot = (containerEl, pointerId, clientX, clientY) => {
+		const rootEl = containerEl.find('bases-plus-view');
+		rootEl.dispatch('pointermove', { pointerId, target: rootEl, clientX, clientY });
+	};
+	const upRoot = (containerEl, pointerId, clientX, clientY) => {
+		const rootEl = containerEl.find('bases-plus-view');
+		rootEl.dispatch('pointerup', { pointerId, target: rootEl, clientX, clientY });
+	};
+	resetStubs();
+	{
+		// 지적 1 — 칸 경계 1px 왼쪽에서 누르고 2px 오른쪽에서 뗀다(손 떨림). 칸은 바뀌지만 3px 문턱 안이라 클릭이다.
+		const tue = weekSafeFrom();
+		const entry = calEntry('경계 떨림', isoOf(tue), isoOf(shiftDay(tue, 2)));
+		const { view, containerEl, frontmatter, opened } = await mountCalendar([entry], { openMode: 'tab' });
+		layoutCalendar(containerEl);
+		const edge = (CAL_WEEK_WIDTH / 7) * (findDay(containerEl, tue).col + 1);
+		const { slot, y } = grabTitleAt(containerEl, tue, 41, edge - 1);
+		moveRoot(containerEl, 41, edge + 1, y);
+		check('2px 떨림으로는 캡처하지 않는다', containerEl.find('bases-plus-view').captured === null);
+		upRoot(containerEl, 41, edge + 1, y);
+		slot.el.dispatch('click', { button: 0 });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		check('칸 경계 위 2px 떨림은 클릭이다 — 쓰지 않는다', frontmatter[entry.file.path] === undefined, JSON.stringify(frontmatter[entry.file.path]));
+		check('칸 경계 위 2px 떨림은 클릭이다 — 노트가 열린다', opened.tabs.length === 1, String(opened.tabs.length));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 대조군 — 같은 자리에서 4px 가면 문턱을 넘어 하루 옮긴다.
+		const tue = weekSafeFrom();
+		const entry = calEntry('경계 넘기', isoOf(tue), isoOf(shiftDay(tue, 2)));
+		const { view, containerEl, frontmatter } = await mountCalendar([entry], {});
+		layoutCalendar(containerEl);
+		const edge = (CAL_WEEK_WIDTH / 7) * (findDay(containerEl, tue).col + 1);
+		const { y } = grabTitleAt(containerEl, tue, 42, edge - 1);
+		moveRoot(containerEl, 42, edge + 3, y);
+		upRoot(containerEl, 42, edge + 3, y);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		const written = frontmatter[entry.file.path] || {};
+		check('문턱을 넘으면 하루 옮긴다(대조군)', written.start === isoOf(shiftDay(tue, 1)) && written.end === isoOf(shiftDay(tue, 3)), JSON.stringify(written));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 지적 2 — 종료가 시작보다 앞서 적힌 노트는 하루짜리로 그려진다. 옮기면 시작만 쓰고 종료는 그대로 둔다(그리는 쪽과 같은 판정).
+		const tue = weekSafeFrom();
+		const entry = calEntry('거꾸로 적힌 종료', isoOf(shiftDay(tue, 1)), isoOf(tue));
+		const { view, containerEl, frontmatter } = await mountCalendar([entry], {});
+		layoutCalendar(containerEl);
+		grabTitleAt(containerEl, shiftDay(tue, 1), 43);
+		dragTo(containerEl, shiftDay(tue, 2), 43);
+		dropAt(containerEl, shiftDay(tue, 2), 43);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		const written = frontmatter[entry.file.path] || {};
+		check('거꾸로 적힌 종료는 덮지 않는다 — 시작만 옮긴다', written.start === isoOf(shiftDay(tue, 2)) && !('end' in written), JSON.stringify(written));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 지적 3 — 종료가 수식이고 그 노트에 값이 있으면 옮길 수 없다(시작만 옮기면 기간이 바뀐다). 이 막기를 지우면 실패한다.
+		const tue = weekSafeFrom();
+		const entry = makeEntry('수식 종료', {
+			'file.file': fileValue('수식 종료'),
+			'note.status': textValue('진행중'),
+			'note.start': dateValue(isoOf(tue)),
+			'formula.fin': dateValue(isoOf(shiftDay(tue, 1))),
+		});
+		const { view, containerEl, frontmatter } = await mountCalendar([entry], { endDate: 'formula.fin' });
+		layoutCalendar(containerEl);
+		const { title } = grabTitleAt(containerEl, tue, 44);
+		check('수식 종료에 값이 있으면 손 모양이 없다', !title.hasClass('is-movable'));
+		check('수식 종료에 값이 있으면 눌러도 옮기기가 안 선다', view.drag === null);
+		dragTo(containerEl, shiftDay(tue, 2), 44);
+		dropAt(containerEl, shiftDay(tue, 2), 44);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		check('수식 종료에 값이 있으면 아무것도 안 쓴다', frontmatter[entry.file.path] === undefined, JSON.stringify(frontmatter[entry.file.path]));
+		view.unload();
+	}
+
+	for (const via of ['title', 'end handle']) {
+		resetStubs();
+		// 지적 6 — 끌다가 그리드 밖에서 놓으면 쓰지 않고 제자리로 되돌려 그린다(1.1 부터의 성질 — 끝단 손잡이도 같다).
+		const tue = weekSafeFrom();
+		const entry = calEntry(`밖에 놓기 ${via}`, isoOf(tue), isoOf(shiftDay(tue, 1)));
+		const { view, containerEl, frontmatter } = await mountCalendar([entry], {});
+		layoutCalendar(containerEl);
+		const before = itemPieces(containerEl).map((p) => [p.weekIndex, p.from, p.to]);
+		if (via === 'title') {
+			grabTitleAt(containerEl, tue, 45);
+		} else {
+			const slot = itemsOn(containerEl, shiftDay(tue, 1)).find((s) => s.itemEl);
+			const handle = slot.el.findAll('bases-plus-cal-handle').find((el) => el.hasClass('mod-end'));
+			handle.dispatch('pointerdown', Object.assign({ button: 0, pointerId: 45, target: handle }, pointOn(containerEl, shiftDay(tue, 1))));
+		}
+		dragTo(containerEl, shiftDay(tue, 3), 45);
+		check(`(전제) ${via} — 끄는 동안 미리보기가 옮겨 그린다`, JSON.stringify(itemPieces(containerEl).map((p) => [p.weekIndex, p.from, p.to])) !== JSON.stringify(before));
+		upRoot(containerEl, 45, 100, 99999);
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		check(`${via} — 그리드 밖에서 놓으면 쓰지 않는다`, frontmatter[entry.file.path] === undefined, JSON.stringify(frontmatter[entry.file.path]));
+		const after = itemPieces(containerEl).map((p) => [p.weekIndex, p.from, p.to]);
+		check(`${via} — 그리드 밖에서 놓으면 제자리로 돌아온다`, JSON.stringify(after) === JSON.stringify(before), `${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+		check(`${via} — 놓은 뒤 끌기가 남지 않는다`, view.drag === null && containerEl.find('bases-plus-view').captured === null);
+		view.unload();
 	}
 }
 
@@ -6546,6 +7744,87 @@ async function tableFixTests() {
 		}
 	}
 
+	console.log('\n[121-1] 모달 — 남이 쏜 가짜 Esc 로는 닫히지 않는다 (1.2 항목 2·3)');
+	resetStubs();
+	{
+		/*
+		 * 마스터 실볼트의 Datepicker 플러그인(0.3.25)은 날짜 위에 커서가 서거나 떠날 때마다 50ms 뒤
+		 * `activeDocument` 에 **가짜 Esc keydown** 을 쏜다(그 플러그인 main.js 의 `_Datepicker.close()` — 생성자도 부른다).
+		 * 코어 키맵은 window 캡처로 받아 진짜인지 보지 않고 맨 위 스코프에 넘긴다(1.15.1 app.js 오프셋 1129724·1130669).
+		 * 모달이 맨 위면 `onEscapeKey` 가 닫는다 — "아무것도 안 했는데 닫힌다" 의 길이다.
+		 *
+		 * 여기서는 코어 키맵이 하는 일(지금 스코프의 handleKey)을 그대로 부른다. 스텁 Modal 의 Esc 등록이 실물과 같다.
+		 */
+		const openModal = async () => {
+			const { app, opened } = makeApp('visible');
+			const mounted = await mount(app, [makeEntry('Note A')]);
+			clickName(mounted.containerEl);
+			await wait();
+			return { app, opened, mounted, leaf: WorkspaceLeaf.instances[0], modal: Modal.instances[0] };
+		};
+		const escape = (isTrusted, extra) => Object.assign({
+			type: 'keydown', key: 'Escape', code: 'Escape', isTrusted,
+			ctrlKey: false, metaKey: false, altKey: false, shiftKey: false,
+			defaultPrevented: false,
+			preventDefault() { this.defaultPrevented = true; },
+		}, extra || {});
+		/** 코어 키맵의 `onKeyEvent` — 지금 스코프의 handleKey 가 false 면 기본 동작과 전파를 막는다. */
+		const pressKey = (modal, evt) => modal.scope.handleKey(evt, { modifiers: stub.Scope.getModifiers(evt), key: evt.key, vkey: evt.key });
+
+		{
+			const { mounted, leaf, modal } = await openModal();
+			check('(전제) 모달이 열렸다', modal !== undefined && modal.isOpen);
+
+			const fake = escape(false);
+			pressKey(modal, fake);
+			check('가짜 Esc(isTrusted 거짓)로는 닫히지 않는다', modal.isOpen === true);
+			check('가짜 Esc 의 기본 동작을 막지 않는다 — 그 Esc 를 기다리는 다른 쪽이 그대로 받는다', fake.defaultPrevented === false);
+			check('편집기 leaf 도 그대로 붙어 있다', leaf.detached === false);
+
+			const real = escape(true);
+			pressKey(modal, real);
+			check('사람이 누른 Esc 로는 닫힌다', modal.isOpen === false);
+			check('그때 기본 동작을 막는다(코어와 같다)', real.defaultPrevented === true);
+			check('닫으면 leaf 를 뗀다', leaf.detached === true);
+			mounted.view.unload();
+		}
+
+		resetStubs();
+		{
+			/*
+			 * 진짜 Esc 는 코어 `onEscapeKey` 를 그대로 탄다 — 그 안의 `defaultPrevented` 판정도 같이 산다.
+			 * (편집기 안 제안 목록이 떠 있을 때의 Esc 는 이 길이 아니다. 제안 목록이 자기 스코프를 맨 위에 올리고
+			 * Esc 에 false 를 돌려줘 키맵이 거기서 멈춘다 — 1.15.1 app.js 오프셋 1599528·1599141.)
+			 */
+			const { mounted, modal } = await openModal();
+			pressKey(modal, escape(true, { defaultPrevented: true }));
+			check('기본 동작이 이미 막힌 진짜 Esc 로는 닫히지 않는다(코어 onEscapeKey 판정을 그대로 탄다)', modal.isOpen === true);
+			modal.close();
+			mounted.view.unload();
+		}
+
+		resetStubs();
+		{
+			// 코어 키맵은 `func(evt, ctx)` 로 부르고 반환값이 false 면 기본 동작과 전파를 막는다 — 둘 다 그대로 잇는다.
+			const { mounted, modal } = await openModal();
+			const original = Modal.prototype.onEscapeKey;
+			const calls = [];
+			Modal.prototype.onEscapeKey = function (...args) { calls.push(args); return false; };
+			let result;
+			try {
+				const evt = escape(true);
+				const ctx = { modifiers: stub.Scope.getModifiers(evt), key: evt.key, vkey: evt.key };
+				result = modal.scope.handleKey(evt, ctx);
+				check('코어 onEscapeKey 에 키맵 문맥(둘째 인자)까지 넘긴다', calls.length === 1 && calls[0][1] === ctx, JSON.stringify(calls.map((c) => c.length)));
+			} finally {
+				Modal.prototype.onEscapeKey = original;
+			}
+			check('코어가 돌려준 값을 키맵에 그대로 돌려준다', result === false, String(result));
+			modal.close();
+			mounted.view.unload();
+		}
+	}
+
 	console.log('\n[122] 모달-1 후속 — 모달 안에서 연 층이 모달 뒤로 숨지 않는다');
 	resetStubs();
 	{
@@ -6809,13 +8088,17 @@ async function bundle5Tests() {
 	resetStubs();
 	{
 		/*
-		 * 후보는 **이 base 안에서 그 속성이 쓴 값**이다(볼트 전역은 비공개 API 라 안 쓴다).
+		 * 태그 칸이라 후보는 볼트 태그다(1.2 요구 8 · 재검토 R1 — [162c]). 이 구획의 볼트에는 이 base 의 두 노트만 있다.
+		 * 목록 칸의 "이 base 안 값 + 볼트 값" 은 [162b].
 		 * 팝업은 공개 `AbstractInputSuggest` 라 코어 제안과 같은 모습·같은 키보드 조작이다.
 		 */
 		const props = ['file.name', 'note.tags'];
 		const a = makeEntry('A', { 'note.tags': listValue(['기획', '검수']) });
 		const b = makeEntry('B', { 'note.tags': listValue(['배포']) });
 		const { app, frontmatter } = makeApp('visible', null, { tags: 'tags' });
+		seedFrontmatter(app, frontmatter, a, { tags: ['기획', '검수'] });
+		seedFrontmatter(app, frontmatter, b, { tags: ['배포'] });
+		putInVault(app, a, b);
 		const { view, containerEl } = await mount(app, [a, b], null, null, props);
 		const suggest = stub.AbstractInputSuggest.instances[0];
 
@@ -6829,7 +8112,7 @@ async function bundle5Tests() {
 
 		// 둘째 행의 칸에서는 반대로 기획·검수가 후보다 — 후보는 칸마다 그 행의 값을 뺀 나머지다.
 		const second = stub.AbstractInputSuggest.instances[1];
-		// 차례는 `collectValues` 가 정한 사전순이다(저장된 값 순서가 있으면 그것이 앞선다).
+		// 차례는 코어 후보와 같은 정렬이다(`vaultValues.ts` `compareValues`).
 		check('칸마다 후보가 다르다', second.getSuggestions('').join('|') === '검수|기획', second.getSuggestions('').join('|'));
 
 		// 고르면 그 자리에서 알약이 되고 바로 저장된다.
@@ -6842,6 +8125,254 @@ async function bundle5Tests() {
 		const renderedEl = new FakeEl('div');
 		suggest.renderSuggestion('배포', renderedEl);
 		check('제안 줄에 값만 그린다', renderedEl.text === '배포', renderedEl.text);
+		view.unload();
+	}
+
+	console.log('\n[162b] 1.2 요구 8 — 목록 칸 값 후보를 볼트 노트들이 쓴 값까지 넓힌다 (공개 경로)');
+	resetStubs();
+	{
+		/*
+		 * 공개 `vault.getMarkdownFiles()` + `metadataCache.getFileCache().frontmatter` 로 훑는다 — 비공개 지점이 늘지 않는다.
+		 * 목록(multitext) 칸 — 거르기와 차례는 코어 목록 위젯의 후보(`getFrontmatterPropertyValuesForKey`, 1.15.0 app.js
+		 * 오프셋 1594043)와 같다. 태그 칸은 제안기가 달라 [162c] 가 본다.
+		 * 글자 칠 때마다 볼트를 훑지 않는다 — 한 번 훑어 두고 메타데이터 캐시 이벤트가 오면 버린다.
+		 */
+		const props = ['file.name', 'note.phase'];
+		const a = makeEntry('A', { 'note.phase': listValue(['기획']) });
+		const b = makeEntry('B', { 'note.phase': listValue(['배포']) });
+		const { app, frontmatter } = makeApp('visible', null, { phase: 'multitext' });
+		seedFrontmatter(app, frontmatter, a, { phase: ['기획'] });
+		seedFrontmatter(app, frontmatter, b, { phase: ['배포'] });
+		const note = (name, front, extension) => {
+			const file = makeFile(name);
+			if (extension) {
+				file.extension = extension;
+				file.path = 'notes/' + name + '.' + extension;
+			}
+			app.vault.files[file.path] = file;
+			if (front) app.metadataCache.caches[file.path] = { frontmatter: front };
+			return file;
+		};
+		// base 의 두 노트도 볼트에 있다 — 실물에서 base 결과는 볼트 노트의 일부다.
+		app.vault.files[a.file.path] = a.file;
+		app.vault.files[b.file.path] = b.file;
+		note('밖1', { phase: ['외부', '기획', 'v10', 'v2'] });
+		note('밖2', { Phase: ['대문자키'] });
+		note('밖3', { phase: '글자하나' });
+		note('밖4', { phase: [2024, true, '   ', '두 줄\n값', 'x '.repeat(60)] });
+		note('밖5', { status: ['다른속성'] });
+		note('밖6', null);
+		note('그림판', { phase: ['캔버스값'] }, 'canvas');
+		// 코어와 다른 점(주석·디자인 기준에 적음) — 글자 아닌 항목이 섞인 목록에서 코어는 노트 값을 통째로 버리고(`Eo`) 우리는 건진다.
+		note('밖8', { phase: ['섞인목록', 3, null] });
+		let scans = 0;
+		const getMarkdownFiles = app.vault.getMarkdownFiles.bind(app.vault);
+		app.vault.getMarkdownFiles = () => { scans++; return getMarkdownFiles(); };
+
+		const { view } = await mount(app, [a, b], null, null, props);
+		const registeredBefore = view._registered.length;
+		check('후보를 열기 전에는 볼트를 훑지 않는다', scans === 0, String(scans));
+
+		const suggest = stub.AbstractInputSuggest.instances[0];
+		const offered = suggest.getSuggestions('');
+		check('다른 노트가 쓴 값이 후보로 나온다', offered.indexOf('외부') !== -1, offered.join('|'));
+		check('이 base 안 값도 그대로 나온다', offered.indexOf('배포') !== -1, offered.join('|'));
+		check('그 칸에 이미 붙은 값은 여전히 빠진다', offered.indexOf('기획') === -1, offered.join('|'));
+		check('같은 값은 한 번만 나온다', offered.filter((value) => value === '배포').length === 1, offered.join('|'));
+		check('글자 하나로 적힌 값도 후보다', offered.indexOf('글자하나') !== -1, offered.join('|'));
+		check('대소문자만 다른 속성 이름도 본다 (알약이 원문을 읽는 규칙과 같다)', offered.indexOf('대문자키') !== -1, offered.join('|'));
+		check(
+			'코어처럼 숫자·참거짓·빈 글자·두 줄 글자·긴 문장은 후보가 아니다',
+			['2024', 'true', '   ', '두 줄\n값'].every((value) => offered.indexOf(value) === -1) && offered.every((value) => value.length <= 100),
+			JSON.stringify(offered)
+		);
+		check('다른 속성의 값은 섞이지 않는다', offered.indexOf('다른속성') === -1);
+		check('(코어와 다른 점) 섞인 목록에서도 글자 항목은 건진다', offered.indexOf('섞인목록') !== -1, offered.join('|'));
+		check('마크다운 노트가 아닌 파일은 훑지 않는다', offered.indexOf('캔버스값') === -1);
+		check(
+			'차례가 코어 후보와 같다 — 숫자는 수로 읽는다 (v2 가 v10 앞)',
+			offered.indexOf('v2') !== -1 && offered.indexOf('v2') < offered.indexOf('v10'),
+			offered.join('|')
+		);
+		check('한 번 훑었다', scans === 1, String(scans));
+
+		suggest.getSuggestions('외');
+		suggest.getSuggestions('외부');
+		stub.AbstractInputSuggest.instances[1].getSuggestions('');
+		check('글자를 더 쳐도, 다른 칸이 열어도 다시 훑지 않는다', scans === 1, String(scans));
+		check('메타데이터 캐시 구독 셋을 이 뷰 수명에 묶는다 (뷰가 닫히면 풀린다)', view._registered.length === registeredBefore + 3, String(view._registered.length - registeredBefore));
+
+		note('밖7', { phase: ['새값'] });
+		app.metadataCache.trigger('changed', app.vault.files['notes/밖7.md']);
+		check('노트가 바뀐다는 알림에는 버리기만 한다 (훑지 않는다)', scans === 1, String(scans));
+		check('다음에 후보를 열면 새 값이 보인다', suggest.getSuggestions('').indexOf('새값') !== -1 && scans === 2, String(scans));
+
+		delete app.vault.files['notes/밖7.md'];
+		app.metadataCache.trigger('deleted', null);
+		check('노트가 지워지면 그 값이 빠진다', suggest.getSuggestions('').indexOf('새값') === -1 && scans === 3, String(scans));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 타임라인 왼쪽 판도 같은 칸이다(팀 결정 10 — 표 칸에만 넓힌다. 칸반·달력 값 메뉴는 그대로).
+		const entry = tlEntry('Note A', '2026-08-10', '2026-08-12');
+		entry.getValue = ((get) => (prop) => (prop === 'note.phase' ? listValue(['기획']) : get(prop)))(entry.getValue);
+		const mounted = await mountTimeline([entry], {}, { types: Object.assign({}, TL_TYPES, { phase: 'multitext' }), properties: ['file.name', 'note.phase'] });
+		mounted.app.vault.files['notes/밖.md'] = makeFile('밖');
+		mounted.app.metadataCache.caches['notes/밖.md'] = { frontmatter: { phase: ['외부'] } };
+		const suggest = stub.AbstractInputSuggest.instances[0];
+		const offered = suggest ? suggest.getSuggestions('') : [];
+		check('타임라인 왼쪽 판의 목록 칸도 볼트 값을 후보로 낸다', offered.indexOf('외부') !== -1, offered.join('|'));
+		mounted.view.unload();
+	}
+
+	console.log('\n[162c] 1.2 보정 — 태그 칸 후보는 코어 태그 위젯처럼 볼트 태그(본문 인라인·상위 태그)다');
+	resetStubs();
+	{
+		/*
+		 * 코어 표의 태그 칸은 목록 칸과 제안기가 다르다 — 태그 위젯 `ZH` → `RH` → `metadataCache.getTags()`(1.15.0 app.js
+		 * 오프셋 1695834·1643831). 우리는 노트마다 공개 `getAllTags` 로 모아 같은 규칙(끝 `/` 떼기, 태그 꼴·숫자뿐 거르기,
+		 * 상위 태그, 대소문자 합치기)을 건다. 비공개 지점은 늘지 않는다(위젯 판정은 열 아이콘이 쓰던 그 자리).
+		 */
+		const props = ['file.name', 'note.tags'];
+		const a = makeEntry('A', { 'note.tags': listValue(['기획']) });
+		const { app, frontmatter } = makeApp('visible', null, { tags: 'tags' });
+		seedFrontmatter(app, frontmatter, a, { tags: ['기획'] });
+		app.vault.files[a.file.path] = a.file;
+		const note = (name, cache) => {
+			const file = makeFile(name);
+			app.vault.files[file.path] = file;
+			app.metadataCache.caches[file.path] = cache;
+		};
+		note('본문만', { tags: [{ tag: '#본문태그' }, { tag: '#프로젝트/설계' }] });
+		note('앞뒤', { frontmatter: { tags: ['#샵붙은', '공백 든 값', '끝슬래시/', '2024', 'a.b'] }, tags: [{ tag: '#123' }] });
+		// 적게 쓴 꼴을 먼저 둔다 — 처음 본 꼴이 많이 쓴 꼴이면 "많이 쓴 꼴 고르기" 가 잠기지 않는다(재검토 R2).
+		note('대소2', { tags: [{ tag: '#alpha' }] });
+		note('대소1', { tags: [{ tag: '#Alpha' }, { tag: '#Alpha' }] });
+		note('글자', { frontmatter: { Tags: '하나뿐' } });
+		let scans = 0;
+		const getMarkdownFiles = app.vault.getMarkdownFiles.bind(app.vault);
+		app.vault.getMarkdownFiles = () => { scans++; return getMarkdownFiles(); };
+
+		const { view } = await mount(app, [a], null, null, props);
+		const suggest = stub.AbstractInputSuggest.instances[0];
+		const offered = suggest.getSuggestions('');
+
+		check('본문에만 쓴 인라인 태그가 후보로 나온다', offered.indexOf('본문태그') !== -1, offered.join('|'));
+		check('상위 태그도 나온다 (#프로젝트/설계 → 프로젝트)', offered.indexOf('프로젝트') !== -1 && offered.indexOf('프로젝트/설계') !== -1, offered.join('|'));
+		check('`#` 을 뗀 이름이다', offered.indexOf('샵붙은') !== -1 && offered.every((value) => value.charAt(0) !== '#'), offered.join('|'));
+		check('끝의 `/` 는 뗀다', offered.indexOf('끝슬래시') !== -1, offered.join('|'));
+		check('끝에 `/` 가 붙은 꼴은 후보에 없다', offered.indexOf('끝슬래시/') === -1, offered.join('|'));
+		check('태그 꼴이 아닌 값(`a.b`)은 후보에 없다', offered.indexOf('a.b') === -1, offered.join('|'));
+		check('공백이 든 값과 숫자뿐인 태그는 태그가 아니다', ['공백 든 값', '2024', '123'].every((value) => offered.indexOf(value) === -1), offered.join('|'));
+		check('대소문자만 다른 태그는 하나로 — 많이 쓴 꼴', offered.filter((value) => value.toLowerCase() === 'alpha').join('|') === 'Alpha', offered.join('|'));
+		check('글자 하나로 적힌 tags 도 (대소문자 키 포함)', offered.indexOf('하나뿐') !== -1, offered.join('|'));
+		check('그 칸에 이미 붙은 태그는 빠진다', offered.indexOf('기획') === -1, offered.join('|'));
+		check('태그 칸도 한 번만 훑는다', scans === 1, String(scans));
+		suggest.getSuggestions('본');
+		check('글자를 더 쳐도 다시 훑지 않는다', scans === 1, String(scans));
+
+		note('새노트', { tags: [{ tag: '#새태그' }] });
+		app.metadataCache.trigger('changed', null);
+		check('노트가 바뀌면 다음에 열 때 새 태그가 보인다', suggest.getSuggestions('').indexOf('새태그') !== -1 && scans === 2, String(scans));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		/*
+		 * 재검토 R1 — 태그 칸은 볼트 태그**만**이다. 이 base 노트의 원문(`Foo`, `#bar`, `a.b`)을 따로 섞으면 태그 규칙을
+		 * 안 거친 값이 끼어 코어에 없는 후보가 뜬다. base 노트도 볼트 노트라 그 태그는 이미 볼트 태그에 들어 있다.
+		 * 코어 태그 위젯이라면 `bar`, `foo` 둘이다 — `Foo` 1번·`foo` 3번이라 많이 쓴 꼴, `a.b` 는 태그 꼴이 아니다.
+		 */
+		const props = ['file.name', 'note.tags'];
+		const a = makeEntry('A', { 'note.tags': listValue(['Foo', '#bar', 'a.b']) });
+		const b = makeEntry('B', { 'note.tags': listValue([]) });
+		const { app, frontmatter } = makeApp('visible', null, { tags: 'tags' });
+		seedFrontmatter(app, frontmatter, a, { tags: ['Foo', '#bar', 'a.b'] });
+		seedFrontmatter(app, frontmatter, b, { tags: [] });
+		putInVault(app, a, b);
+		for (const name of ['본문1', '본문2', '본문3']) {
+			const file = makeFile(name);
+			app.vault.files[file.path] = file;
+			app.metadataCache.caches[file.path] = { tags: [{ tag: '#foo' }] };
+		}
+		const { view } = await mount(app, [a, b], null, null, props);
+		const offered = stub.AbstractInputSuggest.instances[1].getSuggestions('');
+		check('태그 칸 후보는 볼트 태그뿐이다 — 이 base 노트의 원문을 따로 섞지 않는다', offered.join('|') === 'bar|foo', offered.join('|'));
+		view.unload();
+	}
+
+	console.log('\n[162d] 1.2 2차 확인 — 값을 고르거나 쳐서 붙인 뒤 알약 칸을 브라우저가 밀지 않는다, 칸을 떠나면 처음 모습');
+	resetStubs();
+	{
+		/*
+		 * 원문 "상태를 선택시 알약이 잘 안보인다 … 스크롤 하면 알약이 이동되어 올바로 보인다". 그냥 `focus()` 는 브라우저가 입력칸을
+		 * 보이게 하려고 칸을 가로로 민다 — 크로미움 실측 80px 칸 scrollLeft 0 → 25(알약 앞 25px 가 칸 밖). 하네스에는 레이아웃이 없어
+		 * 밀기를 흉내 내지 못하므로 ① 포커스에 `preventScroll` 을 줬는지 ② 브라우저가 민 자리(심은 25)를 우리가 되돌렸는지로 본다.
+		 * 실제 픽셀은 실브라우저 `timeline-chip-pick` 이 잰다.
+		 */
+		const props = ['file.name', 'note.tags'];
+		const a = makeEntry('A', { 'note.tags': listValue(['기획']) });
+		const b = makeEntry('B', { 'note.tags': listValue(['배포']) });
+		const { app, frontmatter } = makeApp('visible', null, { tags: 'tags' });
+		seedFrontmatter(app, frontmatter, a, { tags: ['기획'] });
+		seedFrontmatter(app, frontmatter, b, { tags: ['배포'] });
+		putInVault(app, a, b);
+		const { view, containerEl } = await mount(app, [a, b], null, null, props);
+		const cell = () => cellEls(rowEl(containerEl))[1];
+		const chips = () => cell().find('bases-plus-chips');
+		const input = () => cell().find('bases-plus-chip-input');
+
+		// 고르기(제안) — 브라우저가 칸을 민 상태를 심고 고른다.
+		input().focus();
+		chips().scrollLeft = 25;
+		stub.AbstractInputSuggest.instances[0].selectSuggestion('배포', {});
+		await wait();
+		check('(전제) 고른 값이 알약으로 붙었다', pillTexts(cell()).join('|') === '기획|배포', pillTexts(cell()).join('|'));
+		check('고른 뒤 입력칸으로 돌아가는 포커스는 칸을 밀지 않는다(preventScroll)', !!input().focusOptions && input().focusOptions.preventScroll === true, JSON.stringify(input().focusOptions));
+		check('고른 뒤 알약 칸이 알약 첫머리에 선다(브라우저가 민 25 를 되돌린다)', chips().scrollLeft === 0, String(chips().scrollLeft));
+		check('포커스는 입력칸에 남는다(이어서 칠 수 있다)', global.document.activeElement === input());
+
+		// Enter 로 붙이기도 같은 길이다.
+		chips().scrollLeft = 25;
+		input().value = '검수';
+		input().dispatch('keydown', { key: 'Enter' });
+		await wait();
+		check('Enter 로 붙인 뒤에도 칸을 밀지 않는다', input().focusOptions && input().focusOptions.preventScroll === true && chips().scrollLeft === 0, `${JSON.stringify(input().focusOptions)} / ${chips().scrollLeft}`);
+
+		/*
+		 * 칸을 떠나면 쉬는 모습 — 치느라 민 자리가 남지 않는다. 판정은 칸 단위 focusout 이다(실물은 blur 뒤에 focusout 이 거품으로 올라온다 —
+		 * 스텁 blur 는 focusout 을 안 내 같은 차례로 쏜다).
+		 */
+		chips().scrollLeft = 30;
+		input().blur();
+		input().bubble('focusout', { relatedTarget: null });
+		await wait();
+		check('칸을 떠나면 알약 칸이 처음 모습(scrollLeft 0)으로 돌아온다', chips().scrollLeft === 0, String(chips().scrollLeft));
+		const left = chips();
+		view.onDataUpdated();
+		check('(그대로) 떠난 칸은 편집 막기가 풀려 다시 그려진다', chips() !== left);
+
+		/*
+		 * 교차 검토 지적 1 — x 를 누르면 mousedown 기본 동작이 포커스를 알약(tabindex 0)으로 옮긴다. 그것은 칸을 떠난 것이 아니다 —
+		 * 그때 되돌리면 x 가 누름과 뗌 사이에 커서 밑에서 빠져 click 이 x 에 안 갔다. focusout 은 옮겨 갈 곳(relatedTarget)을 싣는다.
+		 */
+		input().focus();
+		chips().scrollLeft = 51;
+		const pill = cell().findAll('multi-select-pill')[0];
+		input().dispatch('blur', { relatedTarget: pill });
+		input().bubble('focusout', { relatedTarget: pill });
+		check('포커스가 같은 칸 안(알약)으로 옮겨 가면 칸 스크롤을 되돌리지 않는다', chips().scrollLeft === 51, String(chips().scrollLeft));
+		// 재검토 지적 2 — 알약에서 칸 밖으로 나가는 것도 떠난 것이다(Shift+Tab 으로 알약에 간 뒤, x 를 누른 채 끌어 뺀 뒤 칸 밖을 누름).
+		pill.bubble('focusout', { relatedTarget: null });
+		check('알약에서 칸 밖으로 나가도 칸을 떠난 것이다 — 처음 모습(scrollLeft 0)', chips().scrollLeft === 0, String(chips().scrollLeft));
+		chips().scrollLeft = 51;
+		pill.find('multi-select-pill-remove-button').dispatch('click');
+		await wait();
+		check('(그대로) 그 x 누름이 알약을 지운다', (frontmatter['notes/A.md'].tags || []).indexOf('기획') === -1, JSON.stringify(frontmatter['notes/A.md']));
+		check('x 로 지운 뒤 칸이 쉬면 처음 모습(scrollLeft 0)이다', chips().scrollLeft === 0, String(chips().scrollLeft));
 		view.unload();
 	}
 
@@ -7296,10 +8827,11 @@ async function bundle5Tests() {
 		const { view, containerEl } = await mountGroups5({ groupOrderEnabled: true, manualOrderEnabled: true });
 		const rowsEl = containerEl.find('bases-plus-rows');
 
-		// 행마다 뒤에 한 줄을 더 붙이는 하위 클래스처럼 군다.
+		// 행마다 뒤에 한 줄을 더 세우는 하위 클래스처럼 군다 — 타임라인처럼 표의 세우기(`placeRowEl`)로 세운다.
 		view.afterRowAppended = (row) => {
 			const extra = rowsEl.createDiv({ cls: 'bases-plus-row is-linked' });
 			extra.setAttr('data-linked-id', `${row.entry?.file?.path}::linked`);
+			view.placeRowEl(extra);
 		};
 		view.onDataUpdated();
 
@@ -7333,9 +8865,9 @@ async function bundle5Tests() {
 		const { view, containerEl } = await mountGroups5({ groupOrderEnabled: true });
 		const rowsEl = containerEl.find('bases-plus-rows');
 
-		// 행 **뒤에 행이 아닌 것**이 붙는 상황을 만든다 — 렌더 중에 붙어야 그 자리에 남는다.
+		// 행 **뒤에 행이 아닌 것**이 서는 상황을 만든다 — 렌더 중에 표의 세우기로 세워야 그 자리에 선다.
 		view.afterRowAppended = () => {
-			rowsEl.createDiv({ cls: 'bases-plus-some-future-thing' });
+			view.placeRowEl(rowsEl.createDiv({ cls: 'bases-plus-some-future-thing' }));
 		};
 		view.onDataUpdated();
 
@@ -7345,7 +8877,7 @@ async function bundle5Tests() {
 		const indicator = containerEl.find('bases-plus-drop-indicator');
 
 		check('행이 아닌 것도 상자에 있다', els.length > rows.length + headingEls(containerEl).length, String(els.length));
-		check('행 뒤에 행 아닌 것이 붙었다', rowsEl.children[rowsEl.children.length - 1].hasClass('bases-plus-some-future-thing'));
+		check('행 뒤에 행 아닌 것이 붙었다', els[els.length - 1].hasClass('bases-plus-some-future-thing'), els.map((el) => [...el.classes].join('.')).join(' | '));
 
 		/*
 		 * 화면 순서: 헤딩 0 · A 30 · 미래 60 · B 90 · 미래 120 · 헤딩 150 · C 180 · 미래 210.
@@ -7376,7 +8908,7 @@ function seedWidths(containerEl, widths) {
 	}
 }
 
-const flexOf = (containerEl, index) => headerEls(containerEl)[index].style.flex;
+const flexOf = (containerEl, index) => columnFlexOf(headerEls(containerEl)[index]);
 
 async function columnWidthTests() {
 	console.log('\n[190] 표-6 열 폭 — 마스터 사양 C1~C7');
@@ -7780,25 +9312,902 @@ async function kanbanTests() {
 	{
 		const a = kbEntry('A', '진행중');
 		const mounted = await mountKanban([a], [kbGroup('진행중', [a])]);
-		const options = mounted.registration.options(makeConfig());
+		const options = flatOptions(mounted.registration.options(makeConfig()));
 		const optionOf = (key) => options.find((option) => option.key === key);
 
 		check(
-			// 명세 F 뒤에 그룹 넣기 둘(공통-1) — 수식으로 묶은 보드의 카드 끌기·열 + 가 읽는다.
-			'옵션 순서가 명세 F + 그룹 대상 속성이다',
+			// 1.2 요구 29 — 열기 방식과 그룹 대상 속성(공통-1, 수식으로 묶은 보드의 카드 끌기·열 + 가 읽는다)은 묶지 않고,
+			// 나머지는 달력과 같은 묶음 차례(표시·항목·편집)로 선다.
+			'옵션 순서가 명세 F 그대로다(묶음을 편 차례)',
 			options.map((option) => option.key).join(',') ===
-				'openMode,cardLimit,cardsPerColumn,colorBy,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,groupValueProperty',
+				'openMode,groupValueProperty,cardLimit,cardsPerColumn,titleLines,cardHeight,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty',
 			options.map((option) => option.key).join(',')
 		);
 		check('열 제한이 3택이다', Object.keys(optionOf('cardLimit').options).join('|') === 'all|group-top|group-pages', Object.keys(optionOf('cardLimit').options).join('|'));
 		check('기본은 열마다 페이지다', optionOf('cardLimit').default === 'group-pages');
 		check('열당 카드 수 기본은 10 이다', optionOf('cardsPerColumn').placeholder === '10');
 		check('열기 방식이 표·달력과 같은 키다', !!optionOf('openMode'));
+		// 1.2 요구 18 — 제목 줄내림 세 갈래, 기본은 지금 화면(두 줄 · 팀 결정 1).
+		check('제목 줄내림이 세 갈래다 (1.2 요구 18)', Object.keys(optionOf('titleLines').options).join('|') === 'one|two|all', Object.keys(optionOf('titleLines').options).join('|'));
+		check('제목 줄내림 기본은 두 줄이다', optionOf('titleLines').default === 'two');
+		const rootEl = mounted.containerEl.find('bases-plus-view');
+		check('기본에는 줄내림 클래스가 없다(1.1 의 두 줄 규칙 그대로)', !rootEl.hasClass('is-title-one') && !rootEl.hasClass('is-title-all'));
+		for (const [stored, one, all] of [['one', true, false], ['all', false, true], ['모르는 값', false, false], ['two', false, false]]) {
+			mounted.config.set('titleLines', stored);
+			mounted.view.onDataUpdated();
+			check(`제목 줄내림 ${stored} — 한 줄 ${one} · 전부 ${all}`, rootEl.hasClass('is-title-one') === one && rootEl.hasClass('is-title-all') === all);
+		}
 
 		const card = kbCards(kbColumns(mounted.containerEl)[0])[0];
 		card.dispatch('click', { target: plainTarget });
 		await wait();
 		check('카드를 누르면 열린다', Modal.instances.length + mounted.opened.tabs.length > 0);
+		mounted.view.unload();
+	}
+}
+
+// ── 1.2 칸반 다듬기 — 카드에서 바로 고치기 (요구 12 · 팀 결정 3 · 확인 시트 "수정할 속성도 값의 형태대로") ──────
+/**
+ * 칸반 카드와 달력 칩이 **같은 조건으로** 서게 세운다 — 두 뷰가 같은 카드 모듈(`shared/cardBody`)을 쓰므로 기대값을 뷰마다
+ * 따로 적지 않고 한 도우미로 두 뷰를 돌린다. `rows` 는 [이름, 값 객체 맵] 이고 첫 행이 시험 대상이다.
+ */
+async function mountCardBoth(view, rows, stored, options) {
+	const opts = options || {};
+	const types = Object.assign({}, view === '칸반' ? KB_TYPES : CAL_TYPES, opts.types || {});
+	const entries = rows.map(([name, values], index) => makeEntry(name, Object.assign(
+		{ 'file.file': fileValue(name), 'note.status': textValue('진행중') },
+		view === '달력' ? { 'note.start': dateValue(isoOf(dayOfMonth(9 + index))) } : {},
+		values
+	)));
+	const properties = opts.properties || ['file.name'];
+	const mounted = view === '칸반'
+		? await mountKanban(entries, [kbGroup('진행중', entries)], stored, { properties, types })
+		: await mountCalendar(entries, stored, { properties: ['file.name', 'note.start', ...properties.filter((p) => p !== 'file.name')], types });
+	const cardEl = (index) => view === '칸반'
+		? kbCards(kbColumns(mounted.containerEl)[0])[index || 0]
+		: (itemsOn(mounted.containerEl, dayOfMonth(9 + (index || 0)))[0] || { el: null }).el;
+
+	return Object.assign(mounted, { entries, cardEl });
+}
+
+async function kanbanInlineEditTests() {
+	const shownEl = (el) => !!el && !isHidden(el);
+	const goneEl = (el) => !el || isHidden(el);
+	const VIEWS = ['칸반', '달력'];
+
+	console.log('\n[320] 값 알약(`Editable property`)도 그 노트의 값 형태대로 — 참거짓이면 체크박스 글리프 (1.2 확인 시트 마스터 요청)');
+	for (const view of VIEWS) {
+		resetStubs();
+		{
+			const mounted = await mountCardBoth(view, [
+				['M', { 'note.완료': boolValue(false) }],
+				['E', {}],
+				['T', { 'note.완료': textValue('나중에') }],
+			], { listProperty: 'note.완료' });
+			mounted.frontmatter[mounted.entries[0].file.path] = { 완료: false };
+			const card = mounted.cardEl(0);
+			const glyph = card.find('bases-plus-cal-pill-check');
+
+			check(`${view} — 참거짓 값이면 알약이 아니라 체크박스 글리프다`, shownEl(glyph) && goneEl(card.find('bases-plus-cal-item-pill')) && glyph.text === '☐',
+				JSON.stringify([shownEl(glyph), glyph && glyph.text]));
+			check(`${view} — 글리프는 알약 바로 뒤 같은 자리다`, !!glyph && glyph.parent === card.find('bases-plus-cal-item-pill').parent &&
+				glyph.parent.children.indexOf(glyph) === glyph.parent.children.indexOf(card.find('bases-plus-cal-item-pill')) + 1);
+			check(`${view} — 제목 앞 체크박스와 클래스가 다르다`, !!glyph && !glyph.hasClass('bases-plus-cal-check-box'));
+			check(`${view} — 빈 값(체크박스로 등록)도 글리프다 — 고칠 속성으로 고른 자리라 1.1 의 "—" 알약처럼 선다`,
+				shownEl(mounted.cardEl(1).find('bases-plus-cal-pill-check')) && goneEl(mounted.cardEl(1).find('bases-plus-cal-item-pill')));
+			check(`${view} — 글이 적힌 노트는 알약이다(D18 같은 판정)`,
+				shownEl(mounted.cardEl(2).find('bases-plus-cal-item-pill')) && goneEl(mounted.cardEl(2).find('bases-plus-cal-pill-check')));
+
+			glyph.bubble('click', { target: glyph, button: 0 });
+			await wait();
+			check(`${view} — 누르면 그 자리에서 뒤집힌다(true/false 를 고르는 메뉴가 아니다)`,
+				mounted.frontmatter[mounted.entries[0].file.path].완료 === true && valuePicker() === null && Menu.instances.length === 0,
+				JSON.stringify(mounted.frontmatter[mounted.entries[0].file.path]));
+			check(`${view} — 누름이 열기로 새지 않는다`, Modal.instances.length === 0 && mounted.opened.tabs.length === 0);
+			mounted.view.unload();
+		}
+	}
+
+	resetStubs();
+	{
+		// 칸반 — 글리프에서 시작한 누름은 카드 끌기가 아니다(D4). 끊지 않으면 3px 넘는 손떨림이 카드를 다른 열로 옮긴다.
+		const a = kbEntry('A', '진행중', null, false);
+		const b = kbEntry('B', '완료');
+		const mounted = await mountKanban([a, b], [kbGroup('진행중', [a]), kbGroup('완료', [b])], { listProperty: 'note.완료' });
+		layoutBoard(mounted.containerEl);
+		const glyph = kbCards(kbColumns(mounted.containerEl)[0])[0].find('bases-plus-cal-pill-check');
+		const rootEl = mounted.containerEl.find('bases-plus-view');
+		glyph.bubble('pointerdown', { pointerId: 3201, button: 0, clientX: 10, clientY: 60 });
+		rootEl.dispatch('pointermove', { pointerId: 3201, clientX: 260, clientY: 60 });
+		rootEl.dispatch('pointerup', { pointerId: 3201, clientX: 260, clientY: 60 });
+		await wait();
+		check('칸반 — 글리프에서 시작한 누름은 끌기가 아니다', mounted.frontmatter[a.file.path] === undefined, JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+
+	console.log('\n[321] 값 알약 — 누르면 맨 위에 새 값 칸, 그 아래 이 base 의 값 (팀 결정 3 · "입력이 text 면 text 도 입력")');
+	for (const view of VIEWS) {
+		const setup = async () => {
+			resetStubs();
+			const mounted = await mountCardBoth(view, [
+				['M', { 'note.완료': textValue('나중에') }],
+				['P', { 'note.완료': textValue('진행중') }],
+				['Q', { 'note.완료': textValue('다음 주') }],
+			], { listProperty: 'note.완료' });
+			mounted.frontmatter[mounted.entries[0].file.path] = { 완료: '나중에' };
+			const pill = mounted.cardEl(0).find('bases-plus-cal-item-pill');
+			pill.bubble('click', { target: pill, button: 0 });
+
+			return { mounted, pill, picker: valuePicker(), written: () => mounted.frontmatter[mounted.entries[0].file.path].완료 };
+		};
+
+		{
+			const { mounted, pill, picker } = await setup();
+			check(`${view} — 알약 자리에 새 값 칸이 서고 알약은 감춘다`, !!picker && picker.shown && isHidden(pill) &&
+				picker.inputEl.parent === pill.parent && picker.inputEl.parent.children.indexOf(picker.inputEl) === pill.parent.children.indexOf(pill) + 1,
+				JSON.stringify([!!picker, picker && picker.shown, isHidden(pill)]));
+			check(`${view} — 칸에는 지금 값이 들어 있고 전부 골라져 있다(바로 치면 바뀐다)`, !!picker && picker.inputEl.value === '나중에' && picker.inputEl.selected === true);
+			check(`${view} — 손대기 전 목록은 지금 값부터 이 base 의 값 전부다`, !!picker && picker.items.map((it) => it.title).join('|') === '나중에|다음 주|진행중',
+				picker && picker.items.map((it) => it.title).join('|'));
+			check(`${view} — 지금 값에 체크가 있다`, !!picker && picker.items[0].checked === true && !picker.items[0].isNew);
+			check(`${view} — 누름이 열기로 새지 않는다`, Modal.instances.length === 0 && mounted.opened.tabs.length === 0);
+			picker.key('Enter');
+			await wait();
+			check(`${view} — 손대지 않고 Enter 면 쓰지 않는다`, mounted.frontmatter[mounted.entries[0].file.path].완료 === '나중에' && !picker.shown);
+			mounted.view.unload();
+		}
+
+		{
+			const { mounted, picker, written } = await setup();
+			picker.type('검토 중');
+			check(`${view} — 친 글자가 목록 첫 줄이다(코어 제안 창은 첫 줄을 Enter 로 고른다)`, picker.items[0].title === '검토 중' && picker.items[0].isNew === true,
+				JSON.stringify(picker.items.map((it) => [it.title, it.isNew])));
+			picker.key('Enter');
+			await wait();
+			check(`${view} — 새 글을 쳐서 Enter 면 그 글로 쓴다`, written() === '검토 중', JSON.stringify(written()));
+			mounted.view.unload();
+		}
+
+		{
+			// 있는 값의 앞부분만 쳐도 친 글자가 이긴다 — "진" 을 치고 Enter 면 "진행중" 이 아니라 "진" 이다.
+			const { mounted, picker, written } = await setup();
+			picker.type('진');
+			const items = picker.items;
+			check(`${view} — 앞부분이 맞는 값은 친 글자 아래에 남는다`, items.map((it) => it.title).join('|') === '진|진행중', items.map((it) => it.title).join('|'));
+			items[0].click();
+			await wait();
+			check(`${view} — 첫 줄(친 글자)을 고르면 친 글자로 쓴다`, written() === '진', JSON.stringify(written()));
+			mounted.view.unload();
+		}
+
+		{
+			const { mounted, picker, written } = await setup();
+			picker.type('진');
+			picker.items[1].click();
+			await wait();
+			check(`${view} — 아래 값을 고르면 그 값으로 쓴다`, written() === '진행중', JSON.stringify(written()));
+			mounted.view.unload();
+		}
+
+		{
+			const { mounted, pill, picker, written } = await setup();
+			picker.type('버릴 글');
+			picker.key('Escape');
+			await wait();
+			check(`${view} — Esc 는 취소다 — 쓰지 않고 알약이 돌아온다`, written() === '나중에' && !picker.shown && !isHidden(pill), JSON.stringify(written()));
+			mounted.view.unload();
+		}
+
+		{
+			const { mounted, picker, written } = await setup();
+			picker.type('한글');
+			picker.key('Enter', { isComposing: true });
+			await wait();
+			check(`${view} — 조합 중 Enter 는 글자 확정이다(쓰지 않는다)`, written() === '나중에' && picker.shown, JSON.stringify(written()));
+			picker.inputEl.blur();
+			await wait();
+			check(`${view} — 칸을 떠나면 친 글자를 쓴다`, written() === '한글' && !picker.shown, JSON.stringify(written()));
+			mounted.view.unload();
+		}
+
+		{
+			const { mounted, picker, written } = await setup();
+			picker.type('   ');
+			picker.key('Enter');
+			await wait();
+			check(`${view} — 비운 채 Enter 는 지우지 않는다(지우는 길이 아니다)`, written() === '나중에', JSON.stringify(written()));
+			mounted.view.unload();
+		}
+	}
+
+	console.log('\n[326] 값 고르기 — 코어 키맵 순서에서도 Enter 는 친 글, Esc 는 취소다');
+	/*
+	 * 실물은 칸에 포커스가 오면 제안 창이 열리고, 열린 동안 Enter·Esc 는 코어 키맵이 window 캡처에서 그 창의 스코프로 넘기고
+	 * 전파를 끊는다(1.15.0 app.js `onKeyEvent` · `Sl` · `yd`). 칸의 keydown 처리기에는 오지 않는다. 검사 도우미 `key()` 가 그
+	 * 순서로 누른다 — 전에는 칸에 바로 보내 아래 결함이 모두 초록이었다.
+	 */
+	for (const view of VIEWS) {
+		const open = async (rows, index) => {
+			resetStubs();
+			const mounted = await mountCardBoth(view, rows, { listProperty: 'note.완료' });
+			mounted.entries.forEach((entry, i) => {
+				const raw = rows[i][1]['note.완료'];
+				mounted.frontmatter[entry.file.path] = raw ? { 완료: raw.toString() } : {};
+			});
+			const pill = mounted.cardEl(index || 0).find('bases-plus-cal-item-pill');
+			pill.bubble('click', { target: pill, button: 0 });
+			const path = mounted.entries[index || 0].file.path;
+			return { mounted, pill, picker: valuePicker(), written: () => mounted.frontmatter[path].완료 };
+		};
+		const ROWS = [
+			['M', { 'note.완료': textValue('나중에') }],
+			['P', { 'note.완료': textValue('미진행') }],
+			['Q', { 'note.완료': textValue('진행') }],
+			['E', {}],
+		];
+
+		{
+			const { mounted, picker, written } = await open(ROWS);
+			check(`${view} — (전제) 칸에 포커스가 오면 제안 창이 열린다(코어와 같다)`, !!picker && picker.suggest.isOpen);
+			picker.type('버릴 글');
+			picker.key('Escape');
+			await wait();
+			check(`${view} — 글을 치고 Esc 면 칸까지 닫히고 쓰지 않는다`, !picker.shown && written() === '나중에', JSON.stringify([picker.shown, written()]));
+			picker.inputEl.blur();
+			await wait();
+			check(`${view} — Esc 뒤 다른 곳을 눌러도 버리려던 글을 쓰지 않는다`, written() === '나중에', JSON.stringify(written()));
+			mounted.view.unload();
+		}
+
+		{
+			const { mounted, picker, written } = await open(ROWS, 3);
+			check(`${view} — 빈 값 알약을 열면 강조된 첫 줄은 "쓰지 않음" 이다`, !!picker.highlighted && picker.highlighted.kind === 'keep', JSON.stringify(picker.highlighted));
+			picker.key('Enter');
+			await wait();
+			check(`${view} — 빈 값 알약에서 손대지 않고 Enter 면 아무것도 쓰지 않는다`, written() === undefined, JSON.stringify(written()));
+			mounted.view.unload();
+		}
+
+		{
+			// 지금 값이 목록 첫 값이 아닌 노트(Q · 진행)라야 "첫 값을 쓴다" 가 드러난다 — 첫 값이 지금 값이면 우연히 안 쓴다.
+			const { mounted, picker, written } = await open(ROWS, 2);
+			picker.type('');
+			picker.key('Enter');
+			await wait();
+			check(`${view} — 칸을 비우고 Enter 면 아무것도 쓰지 않는다(첫 값을 쓰지 않는다)`, written() === '진행', JSON.stringify(written()));
+			mounted.view.unload();
+		}
+
+		{
+			const { mounted, picker, written } = await open(ROWS);
+			picker.type('진행');
+			check(`${view} — 있는 값과 똑같이 치면 그 값이 첫 줄이다("미진행" 이 아니다)`, !!picker.highlighted && picker.highlighted.value === '진행', JSON.stringify(picker.highlighted));
+			picker.key('Enter');
+			await wait();
+			check(`${view} — "진행" 을 치고 Enter 면 "진행" 을 쓴다`, written() === '진행', JSON.stringify(written()));
+			mounted.view.unload();
+		}
+
+		{
+			const { mounted, picker, written } = await open(ROWS);
+			picker.type('진');
+			picker.key('ArrowDown');
+			const second = picker.highlighted;
+			picker.key('Enter');
+			await wait();
+			check(`${view} — 화살표로 아래 값을 골라 Enter 면 그 값이다`, !!second && written() === second.value && second.value !== '진', JSON.stringify([second, written()]));
+			mounted.view.unload();
+		}
+
+		{
+			const { mounted, picker, written } = await open(ROWS);
+			picker.key('Enter');
+			await wait();
+			check(`${view} — 손대지 않고 Enter 면 쓰지 않는다(지금 값이 첫 줄)`, written() === '나중에' && !picker.shown, JSON.stringify(written()));
+			mounted.view.unload();
+		}
+	}
+
+	console.log('\n[327] 값 고르기 — 칸이 열린 채 다시 그려도 칸은 그 노트에 묶인다');
+	for (const view of VIEWS) {
+		resetStubs();
+		{
+			// QA-7 — A 에 치고 B 알약을 누르면 A 가 떠나며 저장되고, 그 다시 그리기는 B 칸이 열린 뒤에 온다.
+			const mounted = await mountCardBoth(view, [['A', { 'note.완료': textValue('가') }], ['B', { 'note.완료': textValue('나') }]], { listProperty: 'note.완료' });
+			mounted.entries.forEach((entry, i) => { mounted.frontmatter[entry.file.path] = { 완료: ['가', '나'][i] }; });
+			const pillOf = (i) => mounted.cardEl(i).find('bases-plus-cal-item-pill');
+			pillOf(0).bubble('click', { target: pillOf(0), button: 0 });
+			valuePicker().type('다');
+			pillOf(1).bubble('click', { target: pillOf(1), button: 0 });
+			const pickerB = valuePicker();
+			await wait();
+			mounted.view.onDataUpdated();
+			check(`${view} — 다시 그려도 B 칸이 남고 B 알약은 감춘 채다(나란히 서지 않는다)`, pickerB.shown && isHidden(pillOf(1)) && pickerB.inputEl.parent === pillOf(1).parent,
+				JSON.stringify([pickerB.shown, isHidden(pillOf(1))]));
+			check(`${view} — 떠난 A 는 친 값으로 저장됐다`, mounted.frontmatter[mounted.entries[0].file.path].완료 === '다', JSON.stringify(mounted.frontmatter));
+			pickerB.type('라');
+			pickerB.key('Enter');
+			await wait();
+			check(`${view} — 남은 B 칸의 Enter 는 B 에 쓴다`, mounted.frontmatter[mounted.entries[1].file.path].완료 === '라', JSON.stringify(mounted.frontmatter));
+			mounted.view.unload();
+		}
+
+		resetStubs();
+		{
+			// QA-5 — A 칸을 연 채 그 카드 자리에 새 노트 N 이 오도록 다시 그린다. 옛 칸은 쓰지 않고 닫혀야 한다.
+			const rows = [['M', { 'note.완료': textValue('가') }], ['P', { 'note.완료': textValue('나') }]];
+			const mounted = await mountCardBoth(view, rows, { listProperty: 'note.완료' });
+			const [m, p] = mounted.entries;
+			mounted.frontmatter[m.file.path] = { 완료: '가' };
+			const pill = mounted.cardEl(0).find('bases-plus-cal-item-pill');
+			pill.bubble('click', { target: pill, button: 0 });
+			const picker = valuePicker();
+			picker.type('옛 노트에 쓰면 안 됨');
+
+			// N 은 M 과 같은 열·같은 날, 차례는 M 보다 앞이다 — 그 카드(칩) 요소를 N 이 맡는다.
+			const n = makeEntry('A', Object.assign({ 'file.file': fileValue('A'), 'note.status': textValue('진행중'), 'note.완료': textValue('새') },
+				view === '달력' ? { 'note.start': dateValue(isoOf(dayOfMonth(9))) } : {}));
+			const entries = [n, m, p];
+			mounted.view.data = view === '칸반'
+				? new BasesQueryResult(entries, mounted.properties, [kbGroup('진행중', entries)])
+				: new BasesQueryResult(entries, mounted.properties);
+			mounted.view.onDataUpdated();
+			const first = mounted.cardEl(0);
+			const titleOf = (el) => (el.find('bases-plus-kb-card-title') || el.find('bases-plus-cal-item-text')).text;
+			check(`${view} — (전제) 그 카드 자리를 새 노트가 맡았다`, titleOf(first) === 'A', titleOf(first));
+			check(`${view} — 옛 칸은 닫히고 새 노트의 알약이 선다`, !picker.shown && !isHidden(first.find('bases-plus-cal-item-pill')) && first.find('bases-plus-cal-item-pill').text === '새',
+				JSON.stringify([picker.shown, first.find('bases-plus-cal-item-pill').text]));
+			picker.key('Enter');
+			await wait();
+			check(`${view} — 옛 노트에도 새 노트에도 쓰지 않는다`, mounted.frontmatter[m.file.path].완료 === '가' && !mounted.frontmatter[n.file.path], JSON.stringify(mounted.frontmatter));
+			mounted.view.unload();
+		}
+	}
+
+	console.log('\n[329] 값 고르기 — 목록 값은 칸을 비운 채 열고, 친 값 하나로 목록을 바꾼다');
+	for (const view of VIEWS) {
+		for (const where of ['알약', '속성 줄']) {
+			resetStubs();
+			const mounted = await mountCardBoth(view, [['M', { 'note.labels': listValue(['a', 'b']) }], ['P', { 'note.labels': listValue(['z']) }]],
+				where === '알약' ? { listProperty: 'note.labels' } : {},
+				{ types: { labels: 'multitext' }, properties: where === '알약' ? ['file.name'] : ['file.name', 'note.labels'] });
+			const path = mounted.entries[0].file.path;
+			mounted.frontmatter[path] = { labels: ['a', 'b'] };
+			const target = where === '알약'
+				? mounted.cardEl(0).find('bases-plus-cal-item-pill')
+				: mounted.cardEl(0).findAll('bases-plus-cal-item-prop').filter((el) => !isHidden(el)).find((el) => el.find('bases-plus-cal-prop-name').text === 'labels').find('bases-plus-cal-prop-value');
+			target.bubble('click', { target, button: 0 });
+			const picker = valuePicker();
+			check(`${view} ${where} — 칸이 비어 있다(지금 항목을 글로 채우지 않는다)`, !!picker && picker.inputEl.value === '', picker && JSON.stringify(picker.inputEl.value));
+			check(`${view} ${where} — 첫 줄은 "그대로 두기", 지금 항목은 체크로 보인다`, !!picker && picker.highlighted.kind === 'keep' &&
+				['a', 'b'].every((v) => picker.items.some((item) => item.title === v && item.checked)) && picker.items.some((item) => item.title === 'z' && !item.checked),
+				picker && JSON.stringify(picker.items.map((item) => [item.title, item.checked])));
+			picker.type('c');
+			picker.key('Enter');
+			await wait();
+			check(`${view} ${where} — 친 값 하나로 목록을 바꾼다`, JSON.stringify(mounted.frontmatter[path].labels) === '["c"]', JSON.stringify(mounted.frontmatter[path]));
+			mounted.view.unload();
+		}
+	}
+
+	// ── [327] 이어서 — 재검토 탐침 R1–R4 를 옮겼다(제목 앞 알약·속성 줄 묶기, 감춘 카드, 창 전환) ──
+	{
+		const swap = (mounted, view, entries, groups) => {
+			mounted.view.data = view === '칸반'
+				? new BasesQueryResult(entries, mounted.properties, groups || [kbGroup('진행중', entries)])
+				: new BasesQueryResult(entries, mounted.properties);
+			mounted.view.onDataUpdated();
+		};
+		const newEntry = (view, name, values) => makeEntry(name, Object.assign({ 'file.file': fileValue(name), 'note.status': textValue('진행중') },
+			view === '달력' ? { 'note.start': dateValue(isoOf(dayOfMonth(9))) } : {}, values));
+
+		for (const view of VIEWS) {
+			resetStubs();
+			{
+				// R1 — 제목 앞 알약(`Before title` 이 글 속성). 같은 노트로 다시 그리면 칸을 지키고, 다른 노트가 오면 쓰지 않고 닫는다.
+				const mounted = await mountCardBoth(view, [['M', { 'note.memo': textValue('가') }], ['P', { 'note.memo': textValue('나') }]],
+					{ checkboxProperty: 'note.memo' }, { types: { memo: 'text' } });
+				const [m] = mounted.entries;
+				mounted.frontmatter[m.file.path] = { memo: '가' };
+				const lead = mounted.cardEl(0).find('bases-plus-cal-lead-pill');
+				lead.bubble('click', { target: lead, button: 0 });
+				const picker = valuePicker();
+				picker.type('옛 노트');
+				mounted.view.onDataUpdated();
+				check(`${view} 제목 앞 알약 — 같은 노트로 다시 그리면 칸을 지키고 앞 알약은 감춘 채다`, picker.shown && isHidden(mounted.cardEl(0).find('bases-plus-cal-lead-pill')));
+				const n = newEntry(view, 'A', { 'note.memo': textValue('새') });
+				swap(mounted, view, [n].concat(mounted.entries));
+				picker.key('Enter');
+				await wait();
+				check(`${view} 제목 앞 알약 — 다른 노트가 오면 칸이 닫히고 새 노트의 앞 알약이 선다`, !picker.shown && !isHidden(mounted.cardEl(0).find('bases-plus-cal-lead-pill')));
+				check(`${view} 제목 앞 알약 — 옛 노트에도 새 노트에도 쓰지 않는다`, mounted.frontmatter[m.file.path].memo === '가' && !mounted.frontmatter[n.file.path], JSON.stringify(mounted.frontmatter));
+				mounted.view.unload();
+			}
+
+			resetStubs();
+			{
+				// R2 — 목록 속성 줄. 다른 노트가 오면 줄의 칸이 닫히고 쓰지 않는다.
+				const mounted = await mountCardBoth(view, [['M', { 'note.tg': listValue(['a', 'b']) }], ['P', { 'note.tg': listValue(['c']) }]], {},
+					{ properties: ['file.name', 'note.tg'], types: { tg: 'multitext' } });
+				const [m] = mounted.entries;
+				mounted.frontmatter[m.file.path] = { tg: ['a', 'b'] };
+				const valueEl = mounted.cardEl(0).findAll('bases-plus-cal-prop-value').find((el) => !isHidden(el) && el.textContent.indexOf('a') !== -1);
+				valueEl.bubble('click', { target: valueEl, button: 0 });
+				const picker = valuePicker();
+				check(`${view} 목록 속성 줄 — (전제) 줄에 칸이 섰다`, !!picker && picker.shown);
+				picker.type('z');
+				const n = newEntry(view, 'A', { 'note.tg': listValue(['q']) });
+				swap(mounted, view, [n].concat(mounted.entries));
+				picker.key('Enter');
+				await wait();
+				check(`${view} 목록 속성 줄 — 다른 노트가 오면 줄의 칸이 닫히고 쓰지 않는다`, !picker.shown && JSON.stringify(mounted.frontmatter[m.file.path].tg) === '["a","b"]' && !mounted.frontmatter[n.file.path],
+					JSON.stringify([picker.shown, mounted.frontmatter]));
+				mounted.view.unload();
+			}
+
+			resetStubs();
+			{
+				// 줄이 줄어든다 — 같은 노트인데 그 속성이 비어 줄이 접힌다(`clearCardProps`). 칸은 쓰지 않고 닫힌다.
+				const mounted = await mountCardBoth(view, [['M', { 'note.tg': listValue(['a', 'b']) }]], {},
+					{ properties: ['file.name', 'note.tg'], types: { tg: 'multitext' } });
+				const [m] = mounted.entries;
+				mounted.frontmatter[m.file.path] = { tg: ['a', 'b'] };
+				// 달력 칩에는 시작 날짜 줄이 먼저 선다 — 목록 값이 든 줄을 고른다.
+				const valueEl = mounted.cardEl(0).findAll('bases-plus-cal-prop-value').find((el) => !isHidden(el) && el.textContent.indexOf('a') !== -1);
+				valueEl.bubble('click', { target: valueEl, button: 0 });
+				const picker = valuePicker();
+				picker.type('z');
+				const emptied = newEntry(view, 'M', {});
+				mounted.frontmatter[m.file.path] = {};
+				swap(mounted, view, [emptied]);
+				picker.key('Enter');
+				await wait();
+				check(`${view} 줄이 접히면 그 줄의 칸은 쓰지 않고 닫힌다`, !picker.shown && JSON.stringify(mounted.frontmatter[m.file.path]) === '{}', JSON.stringify([picker.shown, mounted.frontmatter]));
+				mounted.view.unload();
+			}
+
+			resetStubs();
+			{
+				/*
+				 * R4 — 창 전환. 창이 포커스를 잃으면 칸에 blur 가 오지만 `activeElement` 는 칸 그대로다(브라우저 성질) — 문서의
+				 * `hasFocus()` 가 거짓이다. Esc 로 읽으면 친 글이 버려졌다. 팀 기본값: 표 칸 편집기처럼 떠남으로 보고 친 값을 쓴다(Esc 만 취소).
+				 */
+				const mounted = await mountCardBoth(view, [['M', { 'note.memo': textValue('가') }], ['P', { 'note.memo': textValue('나') }]],
+					{ listProperty: 'note.memo' }, { types: { memo: 'text' } });
+				const [m] = mounted.entries;
+				mounted.frontmatter[m.file.path] = { memo: '가' };
+				const pill = mounted.cardEl(0).find('bases-plus-cal-item-pill');
+				pill.bubble('click', { target: pill, button: 0 });
+				const picker = valuePicker();
+				picker.type('치던 글');
+				global.document.hasFocus = () => false;
+				picker.inputEl.dispatch('blur');
+				await wait();
+				delete global.document.hasFocus;
+				check(`${view} 창 전환 — 칸을 떠난 것으로 보고 친 글을 쓴다(Esc 만 취소)`, !picker.shown && mounted.frontmatter[m.file.path].memo === '치던 글', JSON.stringify([picker.shown, mounted.frontmatter[m.file.path]]));
+				mounted.view.unload();
+			}
+		}
+
+		resetStubs();
+		{
+			// R3 — 칸이 열린 카드의 노트가 다른 곳에서 바뀌어 열을 떠난다. 카드는 감춰지고 칸은 쓰지 않고 닫혀야 한다.
+			const a = kbEntry('A', '진행중');
+			const b = kbEntry('B', '진행중');
+			const mounted = await mountKanban([a, b], [kbGroup('진행중', [a, b])], { listProperty: 'note.status' });
+			mounted.frontmatter[a.file.path] = { status: '진행중' };
+			mounted.frontmatter[b.file.path] = { status: '진행중' };
+			const card1 = kbCards(kbColumns(mounted.containerEl)[0])[1];
+			const pill = card1.find('bases-plus-cal-item-pill');
+			pill.bubble('click', { target: pill });
+			const picker = valuePicker();
+			picker.type('감춘 카드');
+			// 다른 곳에서 B 가 완료로 바뀌었다 — 그 값이 노트에 이미 적혀 있다.
+			mounted.frontmatter[b.file.path] = { status: '완료' };
+			mounted.view.data = new BasesQueryResult([a, b], mounted.properties, [kbGroup('진행중', [a]), kbGroup('완료', [b])]);
+			mounted.view.onDataUpdated();
+			check('칸반 감춘 카드 — (전제) 그 카드 요소가 감춰졌다', isHidden(card1));
+			check('칸반 감춘 카드 — 칸이 쓰지 않고 닫힌다', !picker.shown);
+			picker.key('Enter');
+			picker.inputEl.blur();
+			await wait();
+			check('칸반 감춘 카드 — 다른 곳에서 바뀐 값을 친 글로 덮지 않는다', mounted.frontmatter[b.file.path].status === '완료' && mounted.frontmatter[a.file.path].status === '진행중',
+				JSON.stringify(mounted.frontmatter));
+			mounted.view.unload();
+		}
+	}
+
+	console.log('\n[328] 값 고르기 — 태그는 `#` 없이 쓴다');
+	for (const view of VIEWS) {
+		resetStubs();
+		const mounted = await mountCardBoth(view, [['M', { 'note.tags': listValue(['#할일']) }], ['P', { 'note.tags': listValue(['#완료']) }]],
+			{ listProperty: 'note.tags' }, { types: { tags: 'tags' } });
+		const path = mounted.entries[0].file.path;
+		mounted.frontmatter[path] = { tags: ['할일'] };
+		const pill = mounted.cardEl(0).find('bases-plus-cal-item-pill');
+		pill.bubble('click', { target: pill, button: 0 });
+		const picker = valuePicker();
+		const done = picker.items.find((item) => item.title === '#완료');
+		check(`${view} — (전제) 후보는 코어처럼 # 이 붙어 온다`, !!done, JSON.stringify(picker.items.map((item) => item.title)));
+		if (done) done.click();
+		await wait();
+		check(`${view} — 고른 태그를 # 없이 쓴다`, JSON.stringify(mounted.frontmatter[path].tags) === '["완료"]', JSON.stringify(mounted.frontmatter[path]));
+		pill.bubble('click', { target: pill, button: 0 });
+		const typing = valuePicker();
+		typing.type('#새태그');
+		typing.key('Enter');
+		await wait();
+		check(`${view} — 친 태그의 # 도 뗀다`, JSON.stringify(mounted.frontmatter[path].tags) === '["새태그"]', JSON.stringify(mounted.frontmatter[path]));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 숫자로 적힌 노트에 친 숫자는 숫자로 쓴다(D18 — 값의 형태). 목록이면 배열이다.
+		for (const [label, value, raw, typed, want] of [['숫자', numberValue(1), 1, '7', 7], ['목록', listValue(['a']), ['a'], 'c', ['c']]]) {
+			for (const view of VIEWS) {
+				resetStubs();
+				const mounted = await mountCardBoth(view, [['M', { 'note.완료': value }]], { listProperty: 'note.완료' });
+				mounted.frontmatter[mounted.entries[0].file.path] = { 완료: raw };
+				const pill = mounted.cardEl(0).find('bases-plus-cal-item-pill');
+				pill.bubble('click', { target: pill, button: 0 });
+				const picker = valuePicker();
+				picker.type(typed);
+				picker.key('Enter');
+				await wait();
+				const got = mounted.frontmatter[mounted.entries[0].file.path].완료;
+				check(`${view} · ${label} — 친 값을 ${label} 형태로 쓴다`, JSON.stringify(got) === JSON.stringify(want) && typeof got === typeof want, `${JSON.stringify(got)} (${typeof got})`);
+				mounted.view.unload();
+			}
+		}
+	}
+
+	resetStubs();
+	{
+		// 칸반 — 칸 안의 누름은 카드 끌기가 아니다. 글자를 끌어 고르는 손짓이 카드를 다른 열로 옮기면 안 된다.
+		const a = kbEntry('A', '진행중');
+		const b = kbEntry('B', '완료');
+		const mounted = await mountKanban([a, b], [kbGroup('진행중', [a]), kbGroup('완료', [b])], { listProperty: 'note.status' });
+		layoutBoard(mounted.containerEl);
+		const pill = kbCards(kbColumns(mounted.containerEl)[0])[0].find('bases-plus-cal-item-pill');
+		pill.bubble('click', { target: pill });
+		const picker = valuePicker();
+		const rootEl = mounted.containerEl.find('bases-plus-view');
+		picker.inputEl.bubble('pointerdown', { pointerId: 3202, button: 0, clientX: 10, clientY: 60 });
+		rootEl.dispatch('pointermove', { pointerId: 3202, clientX: 260, clientY: 60 });
+		rootEl.dispatch('pointerup', { pointerId: 3202, clientX: 260, clientY: 60 });
+		await wait();
+		check('칸반 — 새 값 칸 안의 누름은 카드 끌기가 아니다', mounted.frontmatter[a.file.path] === undefined, JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+
+	console.log('\n[322] 카드 속성 줄 — 글·숫자도 그 자리 입력으로 고친다 (요구 12 · 팀 결정 3)');
+	for (const view of VIEWS) {
+		resetStubs();
+		{
+			const mounted = await mountCardBoth(view, [['M', {
+				'note.memo': textValue('처음 글'),
+				'note.priority': numberValue(3),
+				'note.ref': linkValue('[[다른 노트]]', '다른 노트'),
+			}]], {}, { properties: ['file.name', 'note.memo', 'note.priority', 'note.ref'], types: { memo: 'text', priority: 'number', ref: 'text' } });
+			const path = mounted.entries[0].file.path;
+			mounted.frontmatter[path] = { memo: '처음 글', priority: 3, ref: '[[다른 노트]]' };
+			const rowFor = (name) => mounted.cardEl(0).findAll('bases-plus-cal-item-prop').filter((el) => !isHidden(el))
+				.find((el) => el.find('bases-plus-cal-prop-name').text === name);
+
+			check(`${view} — 글·숫자 줄에 고치는 표식이 붙는다`, rowFor('memo').hasClass('is-editable') && rowFor('priority').hasClass('is-editable'));
+
+			const modalsBefore = Modal.instances.length;
+			rowFor('memo').find('bases-plus-cal-prop-value').bubble('click', { target: rowFor('memo').find('bases-plus-cal-prop-value'), button: 0 });
+			const memoEditor = rowFor('memo').find('bases-plus-cell-textarea');
+			check(`${view} — 글 줄을 누르면 그 자리에 글 입력이 뜬다(지금 값이 들어 있다)`, !!memoEditor && memoEditor.value === '처음 글');
+			// 달력은 세울 때 이미 모달 하나를 만들어 둔다 — 누름 전후의 수로 본다.
+			check(`${view} — 고치는 누름이 열기로 새지 않는다`, Modal.instances.length === modalsBefore && mounted.opened.tabs.length === 0, JSON.stringify([modalsBefore, Modal.instances.length, mounted.opened.tabs.length]));
+			memoEditor.value = '고친 글';
+			memoEditor.dispatch('keydown', { key: 'Enter' });
+			await wait();
+			check(`${view} — Enter 로 글이 저장된다`, mounted.frontmatter[path].memo === '고친 글', JSON.stringify(mounted.frontmatter[path]));
+
+			rowFor('priority').find('bases-plus-cal-prop-value').bubble('click', { target: rowFor('priority').find('bases-plus-cal-prop-value'), button: 0 });
+			const numberEditor = rowFor('priority').find('bases-plus-cell-input');
+			check(`${view} — 숫자 줄은 숫자 입력이다`, !!numberEditor && numberEditor.attrs.type === 'number', numberEditor && numberEditor.attrs.type);
+			numberEditor.value = '8';
+			numberEditor.dispatch('blur');
+			await wait();
+			check(`${view} — 숫자로 저장된다`, mounted.frontmatter[path].priority === 8, JSON.stringify(mounted.frontmatter[path]));
+
+			// 링크 글자 위 누름은 링크를 따라간다 — 고치기로 새면 카드 안 링크가 안 열린다(표 칸과 같은 규칙).
+			const linkEl = rowFor('ref').find('internal-link');
+			linkEl.bubble('click', { target: linkEl, button: 0 });
+			check(`${view} — 링크 글자를 누르면 편집기가 뜨지 않는다`, !rowFor('ref').find('bases-plus-cell-textarea') && !rowFor('ref').find('bases-plus-cell-input'));
+			mounted.view.unload();
+		}
+	}
+
+	resetStubs();
+	{
+		// 칸반 — 편집기 안의 누름은 카드 끌기가 아니다.
+		const a = makeEntry('A', { 'file.file': fileValue('A'), 'note.status': textValue('진행중'), 'note.memo': textValue('글') });
+		const b = kbEntry('B', '완료');
+		const mounted = await mountKanban([a, b], [kbGroup('진행중', [a]), kbGroup('완료', [b])], {}, { properties: ['file.name', 'note.memo'], types: Object.assign({}, KB_TYPES, { memo: 'text' }) });
+		layoutBoard(mounted.containerEl);
+		const valueEl = kbCards(kbColumns(mounted.containerEl)[0])[0].find('bases-plus-cal-prop-value');
+		valueEl.bubble('click', { target: valueEl });
+		const editor = valueEl.find('bases-plus-cell-textarea');
+		const rootEl = mounted.containerEl.find('bases-plus-view');
+		editor.bubble('pointerdown', { pointerId: 3203, button: 0, clientX: 10, clientY: 60 });
+		rootEl.dispatch('pointermove', { pointerId: 3203, clientX: 260, clientY: 60 });
+		rootEl.dispatch('pointerup', { pointerId: 3203, clientX: 260, clientY: 60 });
+		await wait();
+		check('칸반 — 글 편집기 안의 누름은 카드 끌기가 아니다', mounted.frontmatter[a.file.path] === undefined || mounted.frontmatter[a.file.path].status === undefined, JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+}
+
+// ── 1.2 칸반 다듬기 — 보드 (요구 13 열 폭 · 17 열 차례 · 15·20 열 색) ─────────────────────────────
+async function kanbanBoardTests() {
+	console.log('\n[323] 칸반 — 열 경계를 끌어 모든 열을 같은 폭으로 정하고 base 에 저장한다 (1.2 요구 13 · 마스터 답 5번 ⓐ)');
+	resetStubs();
+	{
+		const a = kbEntry('A', '진행중');
+		const b = kbEntry('B', '완료');
+		const mounted = await mountKanban([a, b], [kbGroup('진행중', [a]), kbGroup('완료', [b])]);
+		layoutBoard(mounted.containerEl);
+		const rootEl = mounted.containerEl.find('bases-plus-view');
+		const widthVar = () => rootEl.style['--bases-plus-kb-col-width'];
+		const handles = kbColumns(mounted.containerEl).map((el) => el.find('bases-plus-kb-col-resizer'));
+
+		check('열마다 폭 손잡이가 있고 표 열 폭 손잡이와 같은 클래스다', handles.length === 2 && handles.every((el) => !!el && el.hasClass('bases-plus-th-resizer')));
+		check('기본은 저장값도 폭 변수도 없다(CSS 기본 그대로 · 팀 결정 1)', mounted.config.stored.columnWidth === undefined && !widthVar(), String(widthVar()));
+
+		// layoutBoard 의 열 상자 폭은 220 이다(left..right-20). 첫 열 경계를 오른쪽으로 80 끈다.
+		// 누르고 떼기만 한 손잡이는 저장하지 않는다 — 한 번 누른 base 가 그 폭으로 굳으면 팀 결정 1 위반이다.
+		handles[0].bubble('pointerdown', { pointerId: 3300, button: 0, clientX: 220, clientY: 20 });
+		rootEl.dispatch('pointerup', { pointerId: 3300, clientX: 220, clientY: 20 });
+		check('움직이지 않고 떼면 저장값이 없다', mounted.config.stored.columnWidth === undefined && !widthVar(), JSON.stringify([mounted.config.stored.columnWidth, widthVar()]));
+		// config.set 을 부르는 것만으로 `.base`(임베드면 호스트 노트)가 다시 쓰일 수 있다 — 부른 횟수를 센다.
+		let sets = 0;
+		const realSet = mounted.config.set;
+		mounted.config.set = (key, value) => { sets++; return realSet(key, value); };
+		handles[0].dispatch('dblclick');
+		mounted.config.set = realSet;
+		check('저장값이 없을 때 두 번 눌러도 base 를 쓰지 않는다', mounted.config.stored.columnWidth === undefined && sets === 0, String(sets));
+
+		handles[0].bubble('pointerdown', { pointerId: 3301, button: 0, clientX: 220, clientY: 20 });
+		check('누르면 손잡이가 활성이고 뷰 루트가 캡처를 쥔다', handles[0].hasClass('is-active') && rootEl.captured === 3301);
+		rootEl.dispatch('pointermove', { pointerId: 3301, clientX: 300, clientY: 20 });
+		check('끄는 동안 모든 열의 폭 변수가 함께 바뀐다(저장은 아직)', widthVar() === '300px' && mounted.config.stored.columnWidth === undefined, String(widthVar()));
+		rootEl.dispatch('pointerup', { pointerId: 3301, clientX: 300, clientY: 20 });
+		check('놓으면 한 번 저장한다', mounted.config.stored.columnWidth === 300, JSON.stringify(mounted.config.stored.columnWidth));
+		check('놓으면 손잡이가 꺼지고 캡처를 놓는다', !handles[0].hasClass('is-active') && rootEl.captured === null);
+		mounted.view.onDataUpdated();
+		check('다시 그려도 저장한 폭이다', widthVar() === '300px');
+		check('폭 끌기는 카드도 열 차례도 건드리지 않는다', mounted.config.stored.manualOrder === undefined && mounted.config.stored.groupOrder === undefined && Object.keys(mounted.frontmatter).length === 0);
+
+		handles[1].bubble('pointerdown', { pointerId: 3302, button: 0, clientX: 500, clientY: 20 });
+		rootEl.dispatch('pointermove', { pointerId: 3302, clientX: -900, clientY: 20 });
+		check('좁히면 하한(160)에서 멈춘다', widthVar() === '160px', String(widthVar()));
+		rootEl.dispatch('pointermove', { pointerId: 3302, clientX: 5000, clientY: 20 });
+		check('넓히면 상한(640)에서 멈춘다', widthVar() === '640px', String(widthVar()));
+		rootEl.dispatch('pointercancel', { pointerId: 3302 });
+		check('끊기면 저장하지 않고 저장된 폭으로 돌아간다', widthVar() === '300px' && mounted.config.stored.columnWidth === 300, String(widthVar()));
+
+		handles[0].dispatch('dblclick');
+		check('두 번 누르면 기본 폭으로 — 저장값을 지운다', (mounted.config.stored.columnWidth === null || mounted.config.stored.columnWidth === undefined) && !widthVar(), JSON.stringify([mounted.config.stored.columnWidth, widthVar()]));
+
+		mounted.config.set('columnWidth', 'abc');
+		mounted.view.onDataUpdated();
+		check('손으로 고친 이상한 값은 기본으로 읽는다', !widthVar(), String(widthVar()));
+		mounted.config.set('columnWidth', 9999);
+		mounted.view.onDataUpdated();
+		check('범위 밖 값은 범위 안으로 읽는다', widthVar() === '640px', String(widthVar()));
+		mounted.view.unload();
+	}
+
+	console.log('\n[324] 칸반 — 열 머리를 끌면 옵션 없이 바로 열 차례가 바뀌고 저장된다 (1.2 요구 17 · 팀 결정 5)');
+	resetStubs();
+	{
+		const a = kbEntry('A', '진행중');
+		const b = kbEntry('B', '대기');
+		const c = kbEntry('C', '완료');
+		// 열 셋 + 카드가 없는 원본 그룹(보류) — 빈 열도 끌어 놓은 자리를 지켜야 한다.
+		const mounted = await mountKanban([a, b, c], [kbGroup('진행중', [a]), kbGroup('대기', [b]), kbGroup('완료', [c]), kbGroup('보류', [])]);
+		layoutBoard(mounted.containerEl);
+		const rootEl = mounted.containerEl.find('bases-plus-view');
+		const names = () => kbColumns(mounted.containerEl).map(kbColumnName).join('|');
+		const headOf = (i) => kbColumns(mounted.containerEl)[i].find('bases-plus-kb-colhead');
+
+		check('(전제) 툴바 차례다', names() === '진행중|대기|완료|보류', names());
+
+		headOf(0).bubble('pointerdown', { pointerId: 3401, button: 0, clientX: 40, clientY: 20 });
+		rootEl.dispatch('pointermove', { pointerId: 3401, clientX: 41, clientY: 20 });
+		rootEl.dispatch('pointerup', { pointerId: 3401, clientX: 41, clientY: 20 });
+		check('3px 안의 누름은 끌기가 아니다 — 저장하지 않는다', mounted.config.stored.groupOrder === undefined && mounted.config.stored.groupOrderEnabled === undefined);
+
+		// 첫 열(진행중)을 셋째 열 가운데 너머(x 600)로 끈다 — 완료 뒤로 간다.
+		headOf(0).bubble('pointerdown', { pointerId: 3402, button: 0, clientX: 40, clientY: 20 });
+		rootEl.dispatch('pointermove', { pointerId: 3402, clientX: 300, clientY: 20 });
+		const indicator = mounted.containerEl.find('bases-plus-kb-col-drop');
+		check('끄는 동안 세로 표시자가 선다(표 열 머리 표시자와 같은 클래스)', !!indicator && indicator.hasClass('is-active') && indicator.hasClass('bases-plus-column-drop'));
+		check('끄는 열이 물든다', kbColumns(mounted.containerEl)[0].hasClass('is-being-dragged'));
+		rootEl.dispatch('pointermove', { pointerId: 3402, clientX: 600, clientY: 20 });
+		rootEl.dispatch('pointerup', { pointerId: 3402, clientX: 600, clientY: 20 });
+		await wait();
+		check('놓으면 그 차례로 선다', names() === '대기|완료|진행중|보류', names());
+		check('보이는 열 전부의 차례를 저장하고 수동 차례를 켠다(표의 그룹 수동 순서와 같은 키)',
+			JSON.stringify(mounted.config.stored.groupOrder) === '["대기","완료","진행중","보류"]' && mounted.config.stored.groupOrderEnabled === true,
+			JSON.stringify([mounted.config.stored.groupOrder, mounted.config.stored.groupOrderEnabled]));
+		check('열 끌기는 노트를 건드리지 않는다', Object.keys(mounted.frontmatter).length === 0, JSON.stringify(mounted.frontmatter));
+
+		// 빈 열(보류)을 맨 앞으로 — 계획 층이 빈 그룹을 지워도 끌어 놓은 자리에 선다.
+		layoutBoard(mounted.containerEl);
+		headOf(3).bubble('pointerdown', { pointerId: 3403, button: 0, clientX: 760, clientY: 20 });
+		rootEl.dispatch('pointermove', { pointerId: 3403, clientX: 700, clientY: 20 });
+		rootEl.dispatch('pointermove', { pointerId: 3403, clientX: 5, clientY: 20 });
+		rootEl.dispatch('pointerup', { pointerId: 3403, clientX: 5, clientY: 20 });
+		await wait();
+		check('카드가 없는 열도 끌어 놓은 자리에 선다', names() === '보류|대기|완료|진행중', names());
+		mounted.view.onDataUpdated();
+		check('다시 그려도 그 차례다', names() === '보류|대기|완료|진행중', names());
+
+		// + 위의 누름은 열 끌기가 아니다 — 그 열에 새 노트를 만든다.
+		layoutBoard(mounted.containerEl);
+		const addEl = kbColumns(mounted.containerEl)[1].find('bases-plus-group-add');
+		addEl.bubble('pointerdown', { pointerId: 3404, button: 0, clientX: 450, clientY: 20 });
+		rootEl.dispatch('pointermove', { pointerId: 3404, clientX: 900, clientY: 20 });
+		rootEl.dispatch('pointerup', { pointerId: 3404, clientX: 900, clientY: 20 });
+		check('+ 에서 시작한 누름은 열을 옮기지 않는다', names() === '보류|대기|완료|진행중', names());
+
+		const before = Menu.instances.length;
+		headOf(0).dispatch('contextmenu');
+		const menu = Menu.instances[before];
+		check('열 머리 우클릭에 "툴바 정렬 차례로 되돌리기" 가 있다', !!menu && menu.items.length === 1 && menu.items[0].title === 'Reset to toolbar order' && !menu.items[0].disabled,
+			JSON.stringify(menu && menu.items.map((item) => [item.title, item.disabled])));
+		menu.items[0].click();
+		await wait();
+		check('누르면 툴바 차례로 돌아가고 저장값을 지운다', names() === '진행중|대기|완료|보류' && mounted.config.stored.groupOrderEnabled === false && mounted.config.stored.groupOrder == null,
+			JSON.stringify([names(), mounted.config.stored.groupOrderEnabled, mounted.config.stored.groupOrder]));
+		headOf(0).dispatch('contextmenu');
+		const idle = Menu.instances[Menu.instances.length - 1];
+		check('끌어 정한 차례가 없으면 그 항목은 흐리다', !!idle && idle.items[0].disabled === true);
+
+		// Esc 는 원위치 — 저장하지 않는다.
+		layoutBoard(mounted.containerEl);
+		headOf(0).bubble('pointerdown', { pointerId: 3405, button: 0, clientX: 40, clientY: 20 });
+		rootEl.dispatch('pointermove', { pointerId: 3405, clientX: 600, clientY: 20 });
+		rootEl.dispatch('pointercancel', { pointerId: 3405 });
+		rootEl.dispatch('pointerup', { pointerId: 3405, clientX: 600, clientY: 20 });
+		check('끊긴 끌기는 저장하지 않는다', names() === '진행중|대기|완료|보류' && mounted.config.stored.groupOrderEnabled === false);
+		mounted.view.unload();
+	}
+
+	console.log('\n[325] 칸반 — 열 머리 팔레트 단추로 그 열 값의 색을 고르고 열 배경을 옅게 칠한다 (1.2 요구 15·20 · 리드 추천안)');
+	resetStubs();
+	{
+		const a = kbEntry('A', '진행중');
+		const b = kbEntry('B', '완료');
+		const mounted = await mountKanban([a, b], [kbGroup('진행중', [a]), kbGroup('완료', [b])]);
+		layoutBoard(mounted.containerEl);
+		const rootEl = mounted.containerEl.find('bases-plus-view');
+		const col = (i) => kbColumns(mounted.containerEl)[i];
+		const palette = (i) => col(i).find('bases-plus-kb-palette');
+		const strip = (i) => col(i).find('bases-plus-kb-swatches');
+		const swatches = (i) => strip(i).children;
+
+		check('열마다 색 단추가 머리 안 + 앞에 있다', [0, 1].every((i) => !!palette(i) && palette(i).parent === col(i).find('bases-plus-kb-colhead') &&
+			palette(i).parent.children.indexOf(palette(i)) < palette(i).parent.children.indexOf(col(i).find('bases-plus-group-add'))));
+		check('기본은 칠하지 않고 색 줄도 접혀 있다(팀 결정 1)', [0, 1].every((i) => !col(i).hasClass('is-colored') && isHidden(strip(i))) && mounted.config.stored.columnColors === undefined);
+		check('색 줄은 머리 바로 아래 카드 자리 위에 있다', col(0).children.indexOf(strip(0)) < col(0).children.indexOf(col(0).find('bases-plus-kb-cards')) &&
+			col(0).children.indexOf(strip(0)) > col(0).children.indexOf(col(0).find('bases-plus-kb-colhead')));
+
+		// 색 단추의 누름은 열 끌기가 아니다.
+		palette(0).bubble('pointerdown', { pointerId: 3501, button: 0, clientX: 180, clientY: 20 });
+		rootEl.dispatch('pointermove', { pointerId: 3501, clientX: 600, clientY: 20 });
+		rootEl.dispatch('pointerup', { pointerId: 3501, clientX: 600, clientY: 20 });
+		check('색 단추의 누름은 열을 옮기지 않는다', mounted.config.stored.groupOrder === undefined);
+
+		palette(0).bubble('click', { target: palette(0) });
+		// 색 줄은 "색 없음" + 막대 색 대화상자와 같은 고르기(팔레트 아홉 + 직접 고르기 줄)다.
+		check('누르면 그 열에만 색 줄이 펼쳐진다 — 색 없음 + 팔레트 아홉 + 직접 고르기 줄', !isHidden(strip(0)) && isHidden(strip(1)) && swatches(0).length === 11 &&
+			swatches(0)[0].getAttr('data-slot') === 'none' && swatches(0)[9].getAttr('data-slot') === '9' && swatches(0)[10].hasClass('bases-plus-kb-swatch-custom') &&
+			!!swatches(0)[10].find('bases-plus-bar-color-custom'), String(swatches(0).length));
+		check('지금은 "색 없음" 이 골라져 있다', swatches(0)[0].hasClass('is-selected') && !swatches(0)[2].hasClass('is-selected'));
+		check('스와치 색은 팔레트 변수다(막대 색 대화상자와 같은 그리기)', swatches(0)[2].style.backgroundColor === 'var(--bases-plus-series-2)', String(swatches(0)[2].style.backgroundColor));
+		check('누름이 열기로 새지 않는다', Modal.instances.length === 0 && mounted.opened.tabs.length === 0);
+
+		swatches(0)[2].bubble('click', { target: swatches(0)[2] });
+		check('고르면 저장하고 색 줄을 접는다', JSON.stringify(mounted.config.stored.columnColors) === '{"진행중":2}' && isHidden(strip(0)), JSON.stringify(mounted.config.stored.columnColors));
+		check('그 열의 배경을 그 색으로 칠한다(다른 열은 그대로)', col(0).hasClass('is-colored') && col(0).style['--bases-plus-kb-col-color'] === 'var(--bases-plus-series-2)' && !col(1).hasClass('is-colored'),
+			String(col(0).style['--bases-plus-kb-col-color']));
+		check('노트는 건드리지 않는다(색은 base 에 저장된다)', Object.keys(mounted.frontmatter).length === 0);
+
+		palette(0).bubble('click', { target: palette(0) });
+		check('다시 펼치면 고른 색이 골라져 있다', swatches(0)[2].hasClass('is-selected') && !swatches(0)[0].hasClass('is-selected'));
+		palette(0).bubble('click', { target: palette(0) });
+		check('단추를 다시 누르면 접힌다', isHidden(strip(0)));
+
+		palette(0).bubble('click', { target: palette(0) });
+		swatches(0)[0].bubble('click', { target: swatches(0)[0] });
+		check('"색 없음" 을 고르면 칠을 거두고 저장값을 지운다', !col(0).hasClass('is-colored') && mounted.config.stored.columnColors == null, JSON.stringify(mounted.config.stored.columnColors));
+
+		mounted.config.set('columnColors', { 완료: '#ABC', 진행중: 99 });
+		mounted.view.onDataUpdated();
+		check('손으로 고친 값 — hex 는 펴서 쓰고 범위 밖 번호는 버린다', col(1).style['--bases-plus-kb-col-color'] === '#aabbcc' && !col(0).hasClass('is-colored'), String(col(1).style['--bases-plus-kb-col-color']));
+
+		// 직접 고르기 — 막대 색 대화상자와 같은 `ColorComponent` 칸. 고른 hex 를 그 열의 색으로 저장한다.
+		palette(1).bubble('click', { target: palette(1) });
+		const custom = strip(1).find('bases-plus-bar-color-custom');
+		const colorInput = custom ? custom.children.find((el) => el.tag === 'input') : null;
+		check('직접 고르기 칸이 있고 지금 고른 hex 가 골라져 있다', !!colorInput && custom.hasClass('is-selected') && colorInput.value === '#aabbcc', colorInput && colorInput.value);
+		colorInput.value = '#336699';
+		colorInput.dispatch('change');
+		check('직접 고른 색을 그 열의 색으로 저장하고 칠한다', mounted.config.stored.columnColors.완료 === '#336699' && col(1).style['--bases-plus-kb-col-color'] === '#336699' && isHidden(strip(1)),
+			JSON.stringify(mounted.config.stored.columnColors));
+		mounted.view.unload();
+	}
+
+	console.log('\n[330] 칸반 — 카드 색은 열 색을 따르고 `Color by` 는 칸반에 없다');
+	resetStubs();
+	{
+		const a = kbEntry('A', '진행중');
+		const b = kbEntry('B', '완료');
+		// 1.2 까지 저장된 카드 색 설정이 있는 base — 칸반은 읽지도 쓰지도 않는다.
+		const stored = { colorBy: 'note.status', barColors: { 진행중: 5 }, defaultColor: 3, columnColors: { 진행중: 1 } };
+		const mounted = await mountKanban([a, b], [kbGroup('진행중', [a]), kbGroup('완료', [b])], stored);
+		let sets = 0;
+		const realSet = mounted.config.set;
+		mounted.config.set = (key, value) => { sets++; return realSet(key, value); };
+		mounted.view.onDataUpdated();
+		const cards = kbColumns(mounted.containerEl).map((el) => kbCards(el)[0]);
+		// 옵션은 묶음(1.2 요구 29)으로 서므로 펴서 본다 — 묶음 안에 숨은 `Color by` 도 잡게.
+		const options = flatOptions(mounted.registration.options(makeConfig()));
+
+		check('뷰 옵션에 Color by 가 없다', !options.some((option) => option.key === 'colorBy'), options.map((option) => option.key).join(','));
+		check('카드는 따로 칠하지 않는다 — 저장된 Color by·기본 색이 있어도 카드 색 클래스·변수가 없다',
+			cards.every((card) => !card.hasClass('is-tinted') && !card.hasClass('is-band') && !card.style['--bases-plus-kb-color']),
+			JSON.stringify(cards.map((card) => [card.hasClass('is-tinted'), card.style['--bases-plus-kb-color']])));
+		check('카드는 열 색을 물려받는다 — 칠한 열만 색 변수를 갖는다', kbColumns(mounted.containerEl)[0].hasClass('is-colored') &&
+			kbColumns(mounted.containerEl)[0].style['--bases-plus-kb-col-color'] === 'var(--bases-plus-series-1)' && !kbColumns(mounted.containerEl)[1].hasClass('is-colored'));
+		check('쓰던 저장값은 그대로 두고 쓰지 않는다', sets === 0 && mounted.config.stored.colorBy === 'note.status' && mounted.config.stored.defaultColor === 3, String(sets));
+		mounted.config.set = realSet;
+		mounted.view.unload();
+	}
+
+	console.log('\n[331] 칸반 — 카드 높이 옵션: 좁게 · 보통(기본, 새 여유 값) · 넓게');
+	resetStubs();
+	{
+		const a = kbEntry('A', '진행중');
+		const mounted = await mountKanban([a], [kbGroup('진행중', [a])]);
+		const option = flatOptions(mounted.registration.options(makeConfig())).find((item) => item.key === 'cardHeight');
+		const rootEl = mounted.containerEl.find('bases-plus-view');
+
+		check('세 갈래이고 기본은 보통이다', !!option && Object.keys(option.options).join('|') === 'compact|medium|large' && option.default === 'medium',
+			option && JSON.stringify([Object.keys(option.options), option.default]));
+		check('제목 줄 바로 뒤에 선다', (() => { const keys = flatOptions(mounted.registration.options(makeConfig())).map((item) => item.key); return keys.indexOf('cardHeight') === keys.indexOf('titleLines') + 1; })());
+		check('기본(저장값 없음)은 보통 — 좁게·넓게 클래스가 없다', !rootEl.hasClass('is-card-compact') && !rootEl.hasClass('is-card-large'));
+		for (const [value, compact, large] of [['compact', true, false], ['large', false, true], ['모르는 값', false, false], ['medium', false, false]]) {
+			mounted.config.set('cardHeight', value);
+			mounted.view.onDataUpdated();
+			check(`카드 높이 ${value} — 좁게 ${compact} · 넓게 ${large}`, rootEl.hasClass('is-card-compact') === compact && rootEl.hasClass('is-card-large') === large);
+		}
+		/*
+		 * 단계는 **여백과 간격으로만** 나눈다 — 최소 높이를 걸면 내용이 위에 붙고 아래만 비었다. 노드 검사에는
+		 * 레이아웃이 없어 styles.css 의 선언을 읽어 잠근다(단계별 변수와 카드 규칙이 그 변수를 쓰는지).
+		 */
+		const css = require('fs').readFileSync(require('path').join(__dirname, '..', 'styles.css'), 'utf8');
+		const block = (selector) => { const at = css.indexOf(`${selector} {`); return at === -1 ? '' : css.slice(at, css.indexOf('}', at)); };
+		const vars = (text) => ['pad-y', 'pad-x', 'gap', 'row-gap'].map((name) => (text.match(new RegExp(`--bases-plus-kb-card-${name}:\\s*([^;]+);`)) || [])[1] || null);
+		check('카드 높이 단계에 최소 높이가 없다', css.indexOf('--bases-plus-kb-card-min') === -1 && block('.bases-plus-kb-card').indexOf('min-height') === -1);
+		check('보통(기본) — 여백 12 · 제목–속성 6 · 속성 줄 사이 4', JSON.stringify(vars(block('.bases-plus-view.is-kanban'))) === JSON.stringify(['var(--size-4-3)', 'var(--size-4-3)', 'var(--size-2-3)', 'var(--size-2-2)']),
+			JSON.stringify(vars(block('.bases-plus-view.is-kanban'))));
+		check('좁게 — 여백 8 · 4 · 2', JSON.stringify(vars(block('.bases-plus-view.is-kanban.is-card-compact'))) === JSON.stringify(['var(--size-4-2)', 'var(--size-4-2)', 'var(--size-2-2)', 'var(--size-2-1)']),
+			JSON.stringify(vars(block('.bases-plus-view.is-kanban.is-card-compact'))));
+		check('넓게 — 위아래 16 · 8 · 6(좌우는 보통 그대로)', JSON.stringify(vars(block('.bases-plus-view.is-kanban.is-card-large'))) === JSON.stringify(['var(--size-4-4)', null, 'var(--size-4-2)', 'var(--size-2-3)']),
+			JSON.stringify(vars(block('.bases-plus-view.is-kanban.is-card-large'))));
+		// 열 색 비율 · 끌리는 카드는 열보다 한 단 진하게.
+		check('칠한 열은 열 색 18% · 칠한 열의 끌리는 카드는 30%', /--bases-plus-kb-col-color\) 18%, var\(--background-primary-alt\)/.test(block('.bases-plus-kb-column.is-colored,\n.bases-plus-kb-column.is-colored > .bases-plus-kb-colhead')) &&
+			/--bases-plus-kb-col-color\) 30%/.test(block('.bases-plus-kb-column.is-colored .bases-plus-kb-card.is-being-dragged')));
+		check('카드와 속성 목록이 그 변수를 쓴다', /gap:\s*var\(--bases-plus-kb-card-gap\)/.test(block('.bases-plus-kb-card')) && /row-gap:\s*var\(--bases-plus-kb-card-row-gap\)/.test(block('.bases-plus-kb-card-props')));
 		mounted.view.unload();
 	}
 }
@@ -7904,11 +10313,13 @@ async function i18nTests() {
 
 		const { app } = makeApp('visible');
 		const table = await mount(app, [makeEntry('Note A')]);
-		const options = table.registration.options(table.config);
+		const grouped = table.registration.options(table.config);
+		const options = flatOptions(grouped);
 		const names = options.map((option) => option.displayName);
 
 		check('뷰 이름이 한글이다', table.registration.name === '플러스 표', table.registration.name);
-		check('뷰 옵션 이름이 한글이다', names.join('|') === '행 열기 방식|행 제한|페이지당 행 수|그룹당 행 수|수동 순서|그룹 수동 순서|그룹 대상 속성', names.join('|'));
+		check('뷰 옵션 이름이 한글이다', names.join('|') === '행 열기 방식|그룹 대상 속성|행 제한|페이지당 행 수|그룹당 행 수|수동 순서|그룹 수동 순서', names.join('|'));
+		check('묶음 이름도 한글이다', grouped.filter((o) => o.type === 'group').map((o) => o.displayName).join('|') === '표시|순서', grouped.filter((o) => o.type === 'group').map((o) => o.displayName).join('|'));
 
 		const rowLimit = options.find((option) => option.key === 'rowLimit');
 		check('선택지 글자가 한글이다', rowLimit.options.all === '모두 표시하기' && rowLimit.options.pages === '페이지', JSON.stringify(rowLimit.options));
@@ -8399,6 +10810,21 @@ async function bundle4Tests() {
 		// `height` 만으로는 안 된다 — 세로 flex 항목이라 flex-grow 가 남는 자리를 도로 먹는다.
 		check('자람을 끈다', sized[1].indexOf('flex: 0 0 auto') !== -1, sized[1]);
 		check('기본 하한도 함께 푼다', sized[1].indexOf('min-height: 0') !== -1, sized[1]);
+
+		/*
+		 * 1.2 요구 39 — 비웠을 때의 기본 크기 500px. `height` 가 아니라 flex 기본 크기라야 탭(높이가 정해진 판)에서는
+		 * 지금처럼 남는 자리를 채우고, 높이가 auto 인 노트 임베드에서만 500px 로 선다(프리뷰 실측 — 탭 224 → 224,
+		 * 임베드 180 → 500, 직접 정한 120 → 120). 적어 둔 높이는 `is-sized` 가 이긴다.
+		 */
+		const plot = /\.bases-plus-graph-plot\s*\{([^}]+)\}/.exec(css.replace(/\/\*[\s\S]*?\*\//g, ''));
+		check('(1.2 요구 39) 비우면 기본 크기 500px 에서 늘고 준다', !!plot && /flex:\s*1 1 500px/.test(plot[1]), plot && plot[1]);
+		check('(1.2 요구 39) 눈금이 겹치는 하한은 그대로다', !!plot && plot[1].indexOf('min-height: calc(var(--bases-table-row-height) * 6)') !== -1, plot && plot[1]);
+		check('(1.2 요구 39) 기본값은 높이가 아니라 기본 크기다 — 탭에서 자람을 막지 않는다', !!plot && !/(^|[^-])height:/.test(plot[1].replace(/min-height:[^;]*;/, '')), plot && plot[1]);
+		const mounted = await mountGraph(narrowEntries());
+		const option = flatOptions(mounted.registration.options(mounted.config)).find((o) => o.key === 'plotHeight');
+		check('(1.2 요구 39) 옵션 칸은 그대로 비어 있다 — 쓰던 base 에 값을 적어 넣지 않는다', !!option && option.default === undefined && option.placeholder === 'Auto', JSON.stringify(option));
+		check('(1.2 요구 39) 비운 base 에 높이를 써 넣지 않는다', mounted.config.stored.plotHeight === undefined && !mounted.plotEl.hasClass('is-sized'), JSON.stringify(mounted.config.stored));
+		mounted.view.unload();
 	}
 
 	console.log('\n[154] 주말 띠·주 경계 — 자리 계산 (타임라인-3)');
@@ -8581,7 +11007,7 @@ async function outlinkTests() {
 	resetStubs();
 	{
 		const { view, registration, config } = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')]);
-		const option = registration.options(config).find((one) => one.key === 'showOutlinks');
+		const option = flatOptions(registration.options(config)).find((one) => one.key === 'showOutlinks');
 
 		check('옵션이 있다', !!option, JSON.stringify(option));
 		check('토글이다', option.type === 'toggle', String(option.type));
@@ -8827,16 +11253,16 @@ async function outlinkTests() {
 
 		const parent = () => mounted.containerEl.findAll('bases-plus-row').find((el) => !el.hasClass('is-linked') && !isHidden(el));
 		const linked = () => tlLinkedRows(mounted.containerEl)[0];
-		const flexes = (el) => cellEls(el).map((cell) => cell.style.flex).join('|');
+		const flexes = (el) => cellEls(el).map((cell) => columnFlexOf(cell)).join('|');
 		const same = () => flexes(linked()) === flexes(parent());
 		// 칸이 모자라면 실패로 남아야 한다 — 예외로 터지면 뒤 검사가 전부 안 돈다(고치기 전 코드로 대조해 잡았다).
-		const flexAt = (i) => (cellEls(linked())[i] ? cellEls(linked())[i].style.flex : '(칸 없음)');
+		const flexAt = (i) => (cellEls(linked())[i] ? columnFlexOf(cellEls(linked())[i]) : '(칸 없음)');
 
 		check('칸 수가 윗줄과 같다', cellEls(linked()).length === 4 && cellEls(parent()).length === 4,
 			`${cellEls(linked()).length} vs ${cellEls(parent()).length}`);
 		check('칸마다 폭 규칙이 윗줄과 같다', same(), `${flexes(linked())} vs ${flexes(parent())}`);
 		// 비면 `.bases-plus-cell` 기본(`flex: 1 1 0`)으로 떨어져 판을 균등 분배한다 — 윗줄과 어긋난다.
-		check('폭이 비어 있지 않다', cellEls(linked()).every((cell) => !!cell.style.flex), flexes(linked()));
+		check('폭이 비어 있지 않다', cellEls(linked()).every((cell) => !!columnFlexOf(cell)), flexes(linked()));
 		check('이름은 첫 칸이다', cellEls(linked())[0].textContent === 'Child A', cellEls(linked())[0].textContent);
 		check('나머지 칸은 빈 칸이다', cellEls(linked()).slice(1).every((cell) => cell.textContent === ''));
 
@@ -8965,17 +11391,16 @@ async function tableFix11Tests() {
 		 * 고치러 들어가면 포커스가 상시 입력칸에서 알약 입력으로 옮겨 가며 상시 입력칸이 blur 된다(실물은 늘 그렇다).
 		 * 그 blur 가 재그리기 금지를 풀면 고치는 도중 갱신이 칸을 새로 그려 치던 값이 사라진다.
 		 *
-		 * **스텁 한정 단언이다.** 이 검사가 지키는 것은 "blur 가 재그리기 금지를 풀지 않는다" 까지다.
-		 * 실물에서는 갱신 때 표가 행을 다시 붙이고(`syncGroups` 의 appendChild), 그 순간 행 안의 포커스가 빠져 알약 입력이
-		 * blur 로 확정된다 — 크로미움 149 실측, 스텁 `appendChild` 주석의 "알려진 빈틈". 그 행 재부착 별건을 고치기
-		 * 전까지는 "갱신이 와도 입력이 산다" 가 실물에서 성립하지 않는다(치던 값은 저장되고 편집이 끝난다).
+		 * 예전에는 스텁 한정 단언이었다 — 실물은 갱신 때 표가 행을 다시 붙여(`syncGroups` 의 appendChild) 행 안의
+		 * 포커스가 빠지고 알약 입력이 blur 로 확정됐는데, 스텁은 그 blur 를 "알려진 빈틈"으로 막아 뒀다. 1.2 요구 11 에서
+		 * 행 세우기를 "제자리면 옮기지 않는다"로 고치고 스텁도 옮기기 blur 를 실물대로 낸다 — 이제 실물에서도 성립하는 단언이다.
 		 */
 		// 대조군(고치기 전 번들)에서도 뒤의 검사가 돌아 빨개지도록 빈 입력으로 받친다 — 여기서 멈추면 결함 수를 못 센다.
 		const editing = editInput() || new FakeEl('input');
 		editing.value = '검수 완료';
 		view.data = { data: [entry], properties: props };
 		view.onDataUpdated();
-		check('고치는 도중 갱신이 와도 입력이 산다 (스텁 한정 — 행 재부착 별건)', editInput() === editing && editing.value === '검수 완료', String(editInput() === editing));
+		check('고치는 도중 갱신이 와도 입력이 산다', editInput() === editing && editing.value === '검수 완료', String(editInput() === editing));
 
 		editing.dispatch('keydown', { key: 'Enter' });
 		await wait();
@@ -9104,6 +11529,7 @@ async function tableFix11Tests() {
 		const { app, frontmatter } = makeApp('visible', null, { tags: 'tags' });
 		seedFrontmatter(app, frontmatter, a, { tags: ['검토', '#기획'] });
 		seedFrontmatter(app, frontmatter, b, { tags: ['자료'] });
+		putInVault(app, a, b);
 		const { view, containerEl } = await mount(app, [a, b], null, null, props);
 		const cell = () => cellEls(rowEl(containerEl))[1];
 
@@ -10100,6 +12526,7 @@ async function chipQaTests() {
 		const { app, frontmatter } = makeApp('visible', null, { tags: 'tags' });
 		seedFrontmatter(app, frontmatter, a, { tags: ['기획'] });
 		seedFrontmatter(app, frontmatter, b, { tags: ['', '배포', '  '] });
+		putInVault(app, a, b);
 		const { view, containerEl } = await mount(app, [a, b], null, null, props);
 		const suggest = stub.AbstractInputSuggest.instances[0];
 		const offered = suggest ? suggest.getSuggestions('') : [];
@@ -10318,9 +12745,9 @@ async function groupSeedOptionTests() {
 		const kanban = await mountKanban([kbEntry('A', '진행중')], [kbGroup('진행중', [kbEntry('A', '진행중')])]);
 		const timeline = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')]);
 		const lists = {
-			table: table.registration.options(table.config),
-			kanban: kanban.registration.options(makeConfig()),
-			timeline: timeline.registration.options(timeline.config),
+			table: flatOptions(table.registration.options(table.config)),
+			kanban: flatOptions(kanban.registration.options(makeConfig())),
+			timeline: flatOptions(timeline.registration.options(timeline.config)),
 		};
 		const pick = (list, key) => list.filter((option) => option.key === key);
 
@@ -10950,7 +13377,8 @@ async function linkedEditTests() {
 		check('날짜 칸이 상시 입력이다', !!startA && startA.attrs.type === 'date' && startA.value === '2026-08-11', startA ? `${startA.attrs.type} ${startA.value}` : 'null');
 		check('종료 칸도 같다', !!endA && endA.value === '2026-08-13', endA ? endA.value : 'null');
 		const statusCell = rowA.findAll('bases-plus-cell').find((el) => el.getAttr('data-property') === 'note.status');
-		check('글 칸(status)은 이번 판에 빈 칸이다', !!statusCell && statusCell.children.length === 0);
+		// 1.2 — 날짜 밖 칸도 표와 같은 칸이다(요구 36 · 시트 192행). 빈 글 칸이라도 고칠 수 있는 칸으로 선다.
+		check('글 칸(status)도 표와 같이 고칠 수 있는 칸이다', !!statusCell && statusCell.hasClass('is-editable') && statusCell.hasClass('is-typing'));
 		check('이름 칸은 그대로 링크다', rowA.findAll('bases-plus-cell')[0].textContent === 'Child A');
 
 		const startB = linkedInput(linkedRowOf(mounted, 'Child B'), 'note.start');
@@ -10970,7 +13398,8 @@ async function linkedEditTests() {
 
 		// 칸 빈자리를 누르면 그 입력에 포커스 — 표의 날짜 칸과 같은 동작이다.
 		const endCell = rowA.findAll('bases-plus-cell').find((el) => el.getAttr('data-property') === 'note.end') || null;
-		rowA.find('bases-plus-tl-label').dispatch('click', { button: 0, target: endCell });
+		// 1.2 — 칸 클릭은 표의 칸 처리기(`onCellClick`)가 받는다. 그 처리기는 칸 요소에 걸려 있다.
+		if (endCell) endCell.dispatch('click', { button: 0, target: endCell });
 		check('칸 빈자리를 누르면 입력에 포커스가 간다', !!linkedInput(rowA, 'note.end') && linkedInput(rowA, 'note.end').focused === true);
 		if (linkedInput(rowA, 'note.end')) linkedInput(rowA, 'note.end').blur();
 		mounted.view.unload();
@@ -11077,6 +13506,295 @@ async function linkedEditTests() {
 		await wait();
 		check('그룹을 접으면 연관 행이 떼어진다', linkedRowOf(mounted, 'Child A') === null);
 		check('그룹을 접는 것으로는 아무것도 쓰지 않는다', fmOf(mounted, 'Child A').start === '2026-08-11' && mounted.frontmatter['notes/Note A.md'] === undefined, JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+
+	console.log('\n[274] 연관 행을 보통 행처럼 — 날짜 밖 칸을 고친다 (1.2 요구 36 · 시트 192행 "좌측 … 속성이 수정 되지 않고")');
+	resetStubs();
+	{
+		const props = ['file.name', 'note.start', 'note.end', 'note.status', 'note.priority', 'note.done', 'note.tags', 'formula.calc'];
+		const mounted = await mountLinkedEdit({
+			mount: { properties: props, types: Object.assign({}, TL_TYPES, { priority: 'number', done: 'checkbox', tags: 'tags' }) },
+			seed: [['notes/Child A.md', { start: '2026-08-11', end: '2026-08-13', status: '검토', priority: 2, done: false, tags: ['a', 'b'] }]],
+		});
+		const cellOf = (property) => {
+			const rowA = linkedRowOf(mounted, 'Child A');
+			return rowA ? rowA.findAll('bases-plus-cell').find((el) => el.getAttr('data-property') === property) || null : null;
+		};
+
+		check('글 칸에 그 노트의 값이 보인다', !!cellOf('note.status') && textOf(cellOf('note.status')) === '검토', cellOf('note.status') ? textOf(cellOf('note.status')) : 'null');
+		check('숫자 칸도 보인다', !!cellOf('note.priority') && textOf(cellOf('note.priority')) === '2');
+		check('목록 칸은 표처럼 알약이다', !!cellOf('note.tags') && pillTexts(cellOf('note.tags')).join('|') === 'a|b', cellOf('note.tags') ? pillTexts(cellOf('note.tags')).join('|') : 'null');
+		check('수식 칸은 빈 칸이고 고칠 수 없다', !!cellOf('formula.calc') && textOf(cellOf('formula.calc')) === '' && !cellOf('formula.calc').hasClass('is-editable'));
+		const firstChild = (el) => (el && el.children[0]) || null;
+		check('이름 칸은 링크로 칠해지는 상자다(markdown-rendered)', !!firstChild(cellOf('file.name')) && firstChild(cellOf('file.name')).hasClass('markdown-rendered'));
+		check('다른 칸에는 그 표식이 없다', !!firstChild(cellOf('note.status')) && !firstChild(cellOf('note.status')).hasClass('markdown-rendered'));
+
+		// 글 — 표와 같은 편집기, 그 연관 노트에 쓴다.
+		if (cellOf('note.status')) cellOf('note.status').dispatch('click', { target: plainTarget });
+		const textInput = cellOf('note.status') ? cellOf('note.status').find('bases-plus-cell-input') : null;
+		check('글 칸을 누르면 편집기가 뜬다', !!textInput && textInput.value === '검토', textInput ? textInput.value : 'null');
+		if (textInput) {
+			textInput.value = '완료';
+			textInput.dispatch('keydown', { key: 'Enter' });
+		}
+		await wait();
+		check('Enter 면 그 연관 노트에 쓴다', fmOf(mounted, 'Child A').status === '완료', JSON.stringify(fmOf(mounted, 'Child A')));
+		check('부모 노트는 건드리지 않는다', mounted.frontmatter['notes/Note A.md'] === undefined, JSON.stringify(mounted.frontmatter['notes/Note A.md']));
+
+		// 숫자 — 숫자로 쓴다.
+		if (cellOf('note.priority')) cellOf('note.priority').dispatch('click', { target: plainTarget });
+		const numberInput = cellOf('note.priority') ? cellOf('note.priority').find('bases-plus-cell-input') : null;
+		check('숫자 칸은 숫자 입력이다', !!numberInput && numberInput.attrs.type === 'number');
+		if (numberInput) {
+			numberInput.value = '5';
+			numberInput.dispatch('keydown', { key: 'Enter' });
+		}
+		await wait();
+		check('숫자로 쓴다', fmOf(mounted, 'Child A').priority === 5, JSON.stringify(fmOf(mounted, 'Child A')));
+
+		// 체크박스 — 누르면 그 자리에서 뒤집는다.
+		if (cellOf('note.done')) cellOf('note.done').dispatch('click', { target: plainTarget });
+		await wait();
+		check('체크박스 칸을 누르면 뒤집어 쓴다', fmOf(mounted, 'Child A').done === true, JSON.stringify(fmOf(mounted, 'Child A')));
+
+		// 목록 — 알약 입력칸에 치고 Enter.
+		const chipInput = cellOf('note.tags') ? cellOf('note.tags').find('bases-plus-chip-input') : null;
+		if (chipInput) {
+			chipInput.focus();
+			chipInput.value = 'c';
+			chipInput.dispatch('keydown', { key: 'Enter' });
+			chipInput.blur();
+		}
+		await wait();
+		check('목록 칸에 더하면 목록으로 쓴다', JSON.stringify(fmOf(mounted, 'Child A').tags) === '["a","b","c"]', JSON.stringify(fmOf(mounted, 'Child A').tags));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 객체 값은 표처럼 고칠 수 없다 — 글자로 다루면 고치는 순간 객체가 글자로 덮인다.
+		const props = ['file.name', 'note.meta'];
+		const mounted = await mountLinkedEdit({
+			mount: { properties: props },
+			seed: [['notes/Child A.md', { meta: { a: 1 } }]],
+		});
+		const metaRow = linkedRowOf(mounted, 'Child A');
+		const metaCell = metaRow && metaRow.findAll('bases-plus-cell').find((el) => el.getAttr('data-property') === 'note.meta');
+		check('객체 값 칸은 고칠 수 없는 칸이다', !!metaCell && !metaCell.hasClass('is-editable') && metaCell.getAttr('data-value-type') === 'object', metaCell ? String(metaCell.getAttr('data-value-type')) : 'null');
+		if (metaCell) metaCell.dispatch('click', { target: plainTarget });
+		check('눌러도 편집기가 안 뜬다', !!metaCell && metaCell.find('bases-plus-cell-input') === null);
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		/*
+		 * 대소문자만 다른 키(`Status` 에 열은 `note.status`) — 그 값을 보이고, 고치면 **있던 키에** 쓴다(새 `status` 를 만들지 않는다).
+		 * 코어도 대소문자를 가리지 않고 찾는다(app.js `vr`). 이 줄이 빠져도 검사가 다 통과하던 공백을 잠근다(교차 검토 지적 6).
+		 */
+		const mounted = await mountLinkedEdit({
+			mount: { properties: ['file.name', 'note.status'] },
+			seed: [['notes/Child A.md', { Status: '검토' }]],
+		});
+		const rowA = linkedRowOf(mounted, 'Child A');
+		const cell = rowA ? rowA.findAll('bases-plus-cell').find((el) => el.getAttr('data-property') === 'note.status') : null;
+		check('대소문자만 다른 키의 값이 보인다', !!cell && textOf(cell) === '검토', cell ? textOf(cell) : 'null');
+		if (cell) cell.dispatch('click', { target: plainTarget });
+		const input = cell ? cell.find('bases-plus-cell-input') : null;
+		if (input) {
+			input.value = '완료';
+			input.dispatch('keydown', { key: 'Enter' });
+		}
+		await wait();
+		check('고치면 있던 키에 쓴다(새 키를 안 만든다)', fmOf(mounted, 'Child A').Status === '완료' && !('status' in fmOf(mounted, 'Child A')), JSON.stringify(fmOf(mounted, 'Child A')));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 링크 값은 저장 원문(`[[노트|별칭]]`)으로 고친다 — 실물 `LinkValue.toString` 이 원문을 낸다(app.js 오프셋 1979198).
+		const mounted = await mountLinkedEdit({
+			mount: { properties: ['file.name', 'note.관련'] },
+			seed: [['notes/Child A.md', { 관련: '[[Note B|비]]' }]],
+		});
+		const rowA = linkedRowOf(mounted, 'Child A');
+		const cell = rowA ? rowA.findAll('bases-plus-cell').find((el) => el.getAttr('data-property') === 'note.관련') : null;
+		check('링크 칸은 링크 값으로 선다', !!cell && cell.getAttr('data-value-type') === 'link', cell ? String(cell.getAttr('data-value-type')) : 'null');
+		if (cell) cell.dispatch('click', { target: plainTarget });
+		const input = cell ? cell.find('bases-plus-cell-input') : null;
+		check('편집기에는 저장 원문이 든다(별칭까지)', !!input && input.value === '[[Note B|비]]', input ? input.value : 'null');
+		if (input) input.dispatch('keydown', { key: 'Escape' });
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		/*
+		 * 접두 없는 속성 id(`시작`, `status`) — 실물 코어는 노트 속성으로 읽는다(app.js 오프셋 2093303 `parsePropertyId`).
+		 * 1.2 전 예전 글자 칸에 그렇게 적은 base(시험 볼트의 Demo1)가 있다. 연관 막대도 같은 값을 잇는다.
+		 */
+		const mounted = await mountLinkedEdit({
+			stored: { barLabel: ['start', 'status', 'file.name'] },
+			seed: [['notes/Child A.md', { start: '2026-08-11', end: '2026-08-13', status: '검토' }]],
+		});
+		const label = linkedRowOf(mounted, 'Child A') ? linkedRowOf(mounted, 'Child A').find('bases-plus-tl-bar-label') : null;
+		check('접두 없는 줄도 노트 속성으로 읽어 잇는다', !!label && label.text === '2026-08-11 · 검토 · Child A', label ? label.text : 'null');
+		mounted.view.unload();
+	}
+
+	console.log('\n[275] 연관 막대 — 막대 글자·색·진행중이 보통 막대와 같다 (시트 192행 "색상이 반영되지 않는다 … 제목이라던지")');
+	resetStubs();
+	{
+		const mounted = await mountLinkedEdit({ seed: [['notes/Child A.md', { start: '2026-08-11', end: '2026-08-13', status: '검토' }]] });
+		const labelOf = (name) => {
+			const row = linkedRowOf(mounted, name);
+			const el = row ? row.find('bases-plus-tl-bar-label') : null;
+			return el ? el.text : null;
+		};
+
+		check('막대 글자 기본은 파일 이름이다', labelOf('Child A') === 'Child A', String(labelOf('Child A')));
+		mounted.config.set('barLabel', ['note.status']);
+		mounted.view.onDataUpdated();
+		check('Bar label 을 정하면 그 속성 값이다', labelOf('Child A') === '검토', String(labelOf('Child A')));
+		check('값이 없으면 파일 이름으로 떨어진다(보통 막대와 같은 규칙)', labelOf('Child B') === 'Child B', String(labelOf('Child B')));
+		// 파일 속성은 코어와 같은 값이다 — `file.name` 은 짧은 이름(확장자 없이), `file.fullname` 이 확장자까지다.
+		mounted.config.set('barLabel', ['file.name']);
+		mounted.view.onDataUpdated();
+		check('file.name 은 확장자 없는 이름이다(코어 getShortName 과 같다)', labelOf('Child A') === 'Child A', String(labelOf('Child A')));
+		mounted.config.set('barLabel', ['file.fullname', 'file.ext']);
+		mounted.view.onDataUpdated();
+		check('file.fullname 은 확장자까지, file.ext 는 확장자다', labelOf('Child A') === 'Child A.md · md', String(labelOf('Child A')));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		const mounted = await mountLinkedEdit({ stored: { defaultColor: 3 } });
+		const barA = linkedRowOf(mounted, 'Child A').find('bases-plus-tl-bar');
+		const pointB = linkedRowOf(mounted, 'Child B').find('bases-plus-tl-point');
+		check('기본 색을 고르면 연관 막대도 그 색이다', barA.hasClass('is-tinted') && barA.style['--bases-plus-tl-color'] === 'var(--bases-plus-series-3)', String(barA.style['--bases-plus-tl-color']));
+		check('연관 점도 그 색이다', pointB.hasClass('is-tinted') && pointB.style['--bases-plus-tl-color'] === 'var(--bases-plus-series-3)', String(pointB.style['--bases-plus-tl-color']));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 값별 색 — 연관 노트의 값도 보통 행과 같은 매핑을 본다.
+		const mounted = await mountLinkedEdit({
+			stored: { colorBy: 'note.status', barColors: { 검토: 5 } },
+			seed: [['notes/Child A.md', { start: '2026-08-11', end: '2026-08-13', status: '검토' }]],
+		});
+		const barA = linkedRowOf(mounted, 'Child A').find('bases-plus-tl-bar');
+		check('값에 정한 색이 연관 막대에도 걸린다', barA.style['--bases-plus-tl-color'] === 'var(--bases-plus-series-5)', String(barA.style['--bases-plus-tl-color']));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 진행중 — 종료가 비었고 상태가 진행중이면 오늘까지 늘린다(달력과 같은 규칙 함수).
+		const mounted = await mountLinkedEdit({
+			stored: { inProgressProperty: 'note.status', inProgressValue: '진행중' },
+			seed: [['notes/Child B.md', { start: '2026-08-12', status: '진행중' }]],
+		});
+		const rowB = linkedRowOf(mounted, 'Child B');
+		const barB = rowB ? rowB.find('bases-plus-tl-bar') : null;
+		check('진행중 연관 노트는 오늘까지 늘린 막대다', !!barB && !isHidden(barB) && barB.hasClass('is-open-ended'));
+		mounted.view.unload();
+	}
+
+	console.log('\n[276] 연관 행에 백링크 — 이 노트를 가리키는 노트도 편다 (1.2 요구 37)');
+	/** `linkVault` 는 링크 대상만 파일로 심는다 — 백링크는 **가리키는 쪽**이 파일이어야 뜬다(실물은 둘 다 볼트의 파일이다). */
+	/** 링크 해석 알림 — 뷰는 알림을 모아(`RESOLVED_DELAY` 200ms) 한 번 본다. 실물처럼 쏘고 그만큼 기다린다. */
+	const resolvedSettled = async (mounted) => {
+		mounted.app.metadataCache.trigger('resolved');
+		await new Promise((resolve) => setTimeout(resolve, 250));
+	};
+	const linkVaultBoth = (mounted, graph) => {
+		linkVault(mounted, graph);
+		Object.keys(graph).forEach((from) => {
+			if (!mounted.app.vault.files[from]) mounted.app.vault.files[from] = new TFile(from);
+		});
+	};
+	resetStubs();
+	{
+		const { view, registration, config } = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')]);
+		const options = flatOptions(registration.options(config));
+		const option = options.find((one) => one.key === 'showBacklinks');
+		check('백링크 토글이 있다', !!option && option.type === 'toggle', JSON.stringify(option));
+		check('기본은 꺼짐이다', !!option && option.default !== true);
+		check('아웃링크 토글 바로 뒤에 선다', options.findIndex((one) => one.key === 'showBacklinks') === options.findIndex((one) => one.key === 'showOutlinks') + 1);
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		// 백링크만 켰다 — 나가는 링크(Child A)는 안 뜨고 가리키는 노트(Source)만 뜬다.
+		const mounted = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')], { showBacklinks: true });
+		linkVaultBoth(mounted, { 'notes/Note A.md': ['notes/Child A.md'], 'notes/Source.md': ['notes/Note A.md'] });
+		// 실물처럼 링크를 심은 뒤 해석 끝 알림을 보낸다 — 첫 그리기에서 만든 (빈) 역인덱스가 그때 버려진다.
+		await resolvedSettled(mounted);
+		check('백링크가 있으면 화살표가 선다', !!tlLinkToggle(mounted.containerEl) && !tlLinkToggle(mounted.containerEl).hasClass('is-empty'));
+		if (tlLinkToggle(mounted.containerEl)) tlLinkToggle(mounted.containerEl).dispatch('click');
+		check('펴면 가리키는 노트만 뜬다', tlLinkNames(mounted.containerEl).join('|') === 'Source', tlLinkNames(mounted.containerEl).join('|'));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 둘 다 켰다 — 서로 가리키는 노트(Both)는 한 번만, 자기 자신은 빼고, 이름순이다.
+		const mounted = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')], { showOutlinks: true, showBacklinks: true });
+		linkVaultBoth(mounted, {
+			'notes/Note A.md': ['notes/Both.md', 'notes/Out.md', 'notes/Note A.md'],
+			'notes/Both.md': ['notes/Note A.md'],
+			'notes/Back.md': ['notes/Note A.md'],
+		});
+		await resolvedSettled(mounted);
+		if (tlLinkToggle(mounted.containerEl)) tlLinkToggle(mounted.containerEl).dispatch('click');
+		check('두 방향을 합쳐 한 번씩만 이름순으로 선다', tlLinkNames(mounted.containerEl).join('|') === 'Back|Both|Out', tlLinkNames(mounted.containerEl).join('|'));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		/*
+		 * 역인덱스는 **처음 쓸 때 한 번 만들고 `resolved` 때만 버린다**(J2). 링크 표만 바뀌고 `resolved` 가 안 오면 옛 목록이고,
+		 * 오면 다시 그려 새 목록이다 — 컨트롤러의 갱신은 해석 전이라 그때 읽은 표가 한 박자 늦다.
+		 */
+		const mounted = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')], { showBacklinks: true });
+		linkVaultBoth(mounted, { 'notes/Source.md': ['notes/Note A.md'] });
+		await resolvedSettled(mounted);
+		if (tlLinkToggle(mounted.containerEl)) tlLinkToggle(mounted.containerEl).dispatch('click');
+		linkVaultBoth(mounted, { 'notes/Later.md': ['notes/Note A.md'] });
+		mounted.view.onDataUpdated();
+		check('resolved 전에는 다시 훑지 않는다(역인덱스 유지)', tlLinkNames(mounted.containerEl).join('|') === 'Source', tlLinkNames(mounted.containerEl).join('|'));
+		await resolvedSettled(mounted);
+		check('resolved 가 오면 새 백링크가 뜬다', tlLinkNames(mounted.containerEl).join('|') === 'Later|Source', tlLinkNames(mounted.containerEl).join('|'));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		/*
+		 * 알림은 파일이 바뀔 때마다 온다(d.ts) — 모아서 한 번 보고, 연관 목록이 그대로면 다시 그리지 않는다(교차 검토 지적 4).
+		 */
+		const mounted = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')], { showBacklinks: true });
+		linkVaultBoth(mounted, { 'notes/Source.md': ['notes/Note A.md'] });
+		await resolvedSettled(mounted);
+		let renders = 0;
+		const original = mounted.view.onDataUpdated.bind(mounted.view);
+		mounted.view.onDataUpdated = () => { renders++; return original(); };
+
+		for (let i = 0; i < 5; i++) mounted.app.metadataCache.trigger('resolved');
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		check('링크가 그대로면 알림이 와도 다시 그리지 않는다', renders === 0, String(renders));
+
+		linkVaultBoth(mounted, { 'notes/Later.md': ['notes/Note A.md'] });
+		for (let i = 0; i < 5; i++) mounted.app.metadataCache.trigger('resolved');
+		await new Promise((resolve) => setTimeout(resolve, 250));
+		check('바뀌었으면 몰려온 알림을 묶어 한 번만 다시 그린다', renders === 1, String(renders));
+		if (tlLinkToggle(mounted.containerEl)) tlLinkToggle(mounted.containerEl).dispatch('click');
+		check('그 한 번에 새 백링크가 선다', tlLinkNames(mounted.containerEl).join('|') === 'Later|Source', tlLinkNames(mounted.containerEl).join('|'));
 		mounted.view.unload();
 	}
 }
@@ -11417,7 +14135,7 @@ async function formulaFolderGroupTests() {
 	/*
 	 * 원인(실측): 코어는 새 노트를 볼트 최상위에 "무제 1" 로 만들고(이름은 최상위에서 비어 있는 것을 고른다 —
 	 * 1.15.0 app.js 오프셋 1287630 getAvailablePath), 우리가 그것을 그룹 폴더로 옮긴다. 그런데 달력테스트 폴더에는
-	 * 이미 "무제 1.md" 가 있었다(test-vault 실물). 같은 이름으로 옮기면 코어 어댑터가 던지고
+	 * 이미 "무제 1.md" 가 있었다(시험용 볼트 실물). 같은 이름으로 옮기면 코어 어댑터가 던지고
 	 * (오프셋 521994 "Destination file already exists!") 우리는 콘솔에만 남겨, 노트가 최상위에 남았다.
 	 * 다른 그룹 폴더(한글폴더·category·daily)는 같은 이름이 없어 옮겨졌다 — 그날 볼트의 생성 시각 기록과 맞는다.
 	 */
@@ -11538,7 +14256,7 @@ async function formulaFolderGroupTests() {
  * 수정가능하도록 해야 한다. 그룹은 태그로, 그룹 대상 속성은 폴더로 지정되니 폴더가 생성 되어 보이는 부분과 다르게 동작하는
  * 문제가 된다" · "graph/category 폴더라면 graph/category 갈 수 있도록 해야 한다".
  *
- * 수식 `file.folder.split('/')[-1]` 로 묶은 test-vault 보드의 묶음 category 는 graph/category 에 6개, 최상위 category/ 에
+ * 수식 `file.folder.split('/')[-1]` 로 묶은 시험용 볼트 보드의 묶음 category 는 graph/category 에 6개, 최상위 category/ 에
  * 2개다(실측). 화면 순서는 file.folder 오름차순이라 category/ 쪽이 먼저 나온다 — 그대로 세운다.
  */
 const CATEGORY_MEMBERS = [
@@ -12112,5 +14830,1278 @@ async function reviewGroupTests() {
 		check('칸반 — 값이 빈 열은 놓을 자리로 잡히지 않는다', !targeted);
 		check('칸반 — 값을 지우지 않는다', Object.keys(mounted.frontmatter).length === 0, JSON.stringify(mounted.frontmatter));
 		mounted.view.unload();
+	}
+}
+
+// ── 1.2 결함 묶음 ──────────────────────────────────────────────────────────
+/**
+ * 1.2 요구 14 · 칸반 기준 F 7·8번 — 칸반 제목 앞자리는 **달력과 같은 규칙**이다. 체크박스 타입이면 글리프,
+ * 그 밖이면 값 알약. 1.1 칸반은 타입을 보지 않고 늘 글리프를 그려, 글 속성에서 누르면 값이 `true` 로 덮였다.
+ */
+async function beforeTitleTests() {
+	// 고치기 전 번들에는 제목 앞 알약 요소가 아예 없다 — 대조 실행이 던지지 않고 실패로 남게 null 을 견딘다.
+	const shown = (el) => !!el && !isHidden(el);
+	const gone = (el) => !el || isHidden(el);
+
+	console.log('\n[301] 칸반 — 제목 앞자리는 달력과 같은 규칙이다 (1.2 요구 14 · 칸반 기준 F 7번)');
+	resetStubs();
+	{
+		const a = kbEntry('A', '진행중', null, false);
+		const mounted = await mountKanban([a], [kbGroup('진행중', [a])], { checkboxProperty: 'note.status' });
+		const card = kbCards(kbColumns(mounted.containerEl)[0])[0];
+		const leadEl = card.find('bases-plus-cal-lead-pill');
+
+		check('글 속성이면 제목 앞에 알약이 선다', shown(leadEl) && leadEl.text === '진행중', leadEl && leadEl.text);
+		check('그때 글리프는 안 선다', gone(card.find('bases-plus-cal-check-box')));
+
+		// 글리프에 클릭이 닿아도(감춰졌거나 화면을 잘못 그렸어도) 쓰지 않는다 — 1.1 은 여기서 `status: true` 가 됐다.
+		mounted.frontmatter[a.file.path] = { status: '진행중' };
+		card.find('bases-plus-cal-check-box').dispatch('click');
+		await wait();
+		check('글 속성은 뒤집지 않는다 (true 로 덮지 않는다)', mounted.frontmatter[a.file.path].status === '진행중', JSON.stringify(mounted.frontmatter));
+		delete mounted.frontmatter[a.file.path];
+
+		if (leadEl) {
+			check('제목 앞 알약이 제목보다 앞이다', leadEl.parent.children.indexOf(leadEl) < leadEl.parent.children.indexOf(card.find('bases-plus-kb-card-title')));
+			check('오른쪽 값 알약과 클래스가 다르다', !leadEl.hasClass('bases-plus-cal-item-pill'));
+
+			// 알약에서 시작한 누름은 카드 끌기가 아니다(D4) — 끊지 않으면 3px 넘는 손떨림이 값을 옮긴다.
+			layoutBoard(mounted.containerEl);
+			const rootEl = mounted.containerEl.find('bases-plus-view');
+			leadEl.bubble('pointerdown', { pointerId: 3101, button: 0, clientX: 10, clientY: 60 });
+			rootEl.dispatch('pointermove', { pointerId: 3101, clientX: 260, clientY: 60 });
+			rootEl.dispatch('pointerup', { pointerId: 3101, clientX: 260, clientY: 60 });
+			await wait();
+			check('알약에서 시작한 누름은 끌기가 아니다', mounted.frontmatter[a.file.path] === undefined, JSON.stringify(mounted.frontmatter));
+
+			leadEl.bubble('click', { target: leadEl });
+			const menu = valuePicker();
+			check('누르면 값 메뉴가 뜬다', !!menu && menu.shown && menu.items.length >= 1);
+			check('누름이 열기로 새지 않는다', Modal.instances.length === 0 && mounted.opened.tabs.length === 0);
+
+			// 지금 값을 다시 고르면 쓰지 않는다 — 새 값 칸(맨 위)에 쳐서 고른다(1.2 팀 결정 3).
+			if (menu) {
+				menu.type('대기');
+				menu.items[0].click();
+			}
+			await wait();
+			check('고른 값이 그 속성에 글로 써진다', mounted.frontmatter[a.file.path]?.status === '대기', JSON.stringify(mounted.frontmatter));
+		}
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		const a = kbEntry('A', '진행중', null, false);
+		const mounted = await mountKanban([a], [kbGroup('진행중', [a])], { checkboxProperty: 'note.완료' });
+		const card = kbCards(kbColumns(mounted.containerEl)[0])[0];
+
+		check('체크박스 타입이면 글리프다', shown(card.find('bases-plus-cal-check-box')) && card.find('bases-plus-cal-check-box').text === '☐');
+		check('그때 제목 앞 알약은 안 선다', gone(card.find('bases-plus-cal-lead-pill')));
+
+		card.find('bases-plus-cal-check-box').bubble('click');
+		await wait();
+		check('글리프를 누르면 뒤집힌다 (대조군)', mounted.frontmatter[a.file.path]?.완료 === true, JSON.stringify(mounted.frontmatter));
+		check('글리프 누름이 열기로 새지 않는다', Modal.instances.length === 0 && mounted.opened.tabs.length === 0);
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 글 속성이 빈 노트 — 알약 자리는 `—` 로 선다(달력과 같다). 체크박스 하위 옵션은 걸리지 않는다.
+		const a = kbEntry('A', '진행중');
+		const b = makeEntry('B', { 'file.file': fileValue('B') });
+		const mounted = await mountKanban([a, b], [kbGroup('진행중', [a, b])], { checkboxProperty: 'note.status' });
+		const leadOf = (i) => kbCards(kbColumns(mounted.containerEl)[0])[i].find('bases-plus-cal-lead-pill');
+
+		check('값이 빈 노트에도 알약이 `—` 로 선다', shown(leadOf(1)) && leadOf(1).text === '—', leadOf(1) && leadOf(1).text);
+
+		// 같은 카드가 체크박스 속성으로 바뀌면 알약이 물러난다 — 풀에서 재사용하는 요소라 감춤이 남아야 한다.
+		mounted.view.config.set('checkboxProperty', 'note.완료');
+		mounted.view.onDataUpdated();
+		check('속성을 바꾸면 알약이 물러난다', gone(leadOf(0)) && gone(leadOf(1)));
+		check('속성이 없는 노트에는 글리프를 기본으로 안 세운다', gone(kbCards(kbColumns(mounted.containerEl)[0])[1].find('bases-plus-cal-check-box')));
+		mounted.view.unload();
+	}
+
+	console.log('\n[302] 칸반 — `Checkbox on notes without it` 은 체크박스 속성일 때만 보인다 (칸반 기준 F 8번)');
+	resetStubs();
+	{
+		const mounted = await mountKanban([kbEntry('A', '진행중')], [kbGroup('진행중', [kbEntry('A', '진행중')])]);
+		const hiddenFor = (stored) => {
+			const options = flatOptions(mounted.registration.options(makeConfig({ stored })));
+			return options.find((option) => option.key === 'checkboxWhenMissing').shouldHide();
+		};
+		const calendar = await mountCalendar([calEntry('Note A', isoOf(dayOfMonth(10)))], {}, { types: KB_TYPES });
+		const calendarHiddenFor = (stored) => {
+			const options = flatOptions(calendar.registration.options(makeConfig({ stored })));
+			return options.find((option) => option.key === 'checkboxWhenMissing').shouldHide();
+		};
+
+		check('속성을 안 고르면 감춘다', hiddenFor({}) === true);
+		check('글 속성이면 감춘다', hiddenFor({ checkboxProperty: 'note.status' }) === true);
+		check('체크박스 속성이면 보인다', hiddenFor({ checkboxProperty: 'note.완료' }) === false);
+		/*
+		 * 알약 자리 둘(제목 앞자리·값 알약)은 노트 속성만 고르게 한다(1.2 마스터 결정 D21). 타입은 거르지 않는다 —
+		 * 글이면 알약, 체크박스면 글리프로 서는 자리라서다. 두 뷰를 같은 후보로 돌려 결과를 맞댄다.
+		 */
+		const picks = ['note.status', 'note.완료', 'note.due', 'file.folder', 'file.name', 'formula.score'];
+		const kanbanOptions = flatOptions(mounted.registration.options(makeConfig()));
+		const calendarOptions = flatOptions(calendar.registration.options(makeConfig()));
+		const filterOf = (options, key) => (options.find((option) => option.key === key) || {}).filter;
+		for (const key of ['checkboxProperty', 'listProperty']) {
+			const kanbanFilter = filterOf(kanbanOptions, key);
+			const calendarFilter = filterOf(calendarOptions, key);
+			const got = picks.map((p) => (kanbanFilter ? kanbanFilter(p) : null));
+			check(`칸반 ${key} — 노트 속성만 목록에 낸다 (1.2 D21)`, JSON.stringify(got) === '[true,true,true,false,false,false]', JSON.stringify(got));
+			// 어느 쪽 필터가 없는 번들(대조 실행)에서도 던지지 않고 실패로 남게 한다(2차 교차 검토 지적 C).
+			check(`칸반 ${key} — 거르는 결과가 달력과 같다`, !!kanbanFilter && !!calendarFilter && picks.every((p) => kanbanFilter(p) === calendarFilter(p)),
+				JSON.stringify(picks.map((p) => [p, kanbanFilter ? kanbanFilter(p) : null, calendarFilter ? calendarFilter(p) : null])));
+		}
+		// 두 뷰를 같은 조건으로 돌려 결과를 맞댄다 — 한쪽만 빠진 단계가 드러난다.
+		const cases = [{}, { checkboxProperty: 'note.status' }, { checkboxProperty: 'note.완료' }, { checkboxProperty: 'note.due' }];
+		check('감춤 조건이 달력과 같다', cases.every((stored) => hiddenFor(stored) === calendarHiddenFor(stored)),
+			cases.map((stored) => `${stored.checkboxProperty || '-'}:${hiddenFor(stored)}/${calendarHiddenFor(stored)}`).join(' '));
+		mounted.view.unload();
+		calendar.view.unload();
+	}
+
+	console.log('\n[303] 체크박스로 등록된 속성 — 그 노트의 값 형태대로 그리고 고친다 (1.2 마스터 결정 D18)');
+	/*
+	 * 1.2 요구 14 의 가드가 막던 자리를 마스터가 정했다(D18 — "해당 속성 형태로. 목록형태면 그렇게, 텍스트 형태면 그렇게").
+	 * 속성이 체크박스로 등록됐어도 그 노트에 글·목록·숫자가 적혀 있으면 **그 형태로 그리고 그 형태로 고친다**. 쓰는 값도
+	 * 그 형태다(목록이면 배열, 글이면 글자). 표 칸·카드 속성 줄·칸반 제목 앞자리와 값 알약·달력 제목 앞자리 모두 같다.
+	 */
+	const D18_TYPES = { status: 'text', 완료: 'checkbox' };
+	const formEntry = (name, value, extra) => makeEntry(name, Object.assign({ 'file.file': fileValue(name), 'note.status': textValue('진행중'), 'note.완료': value }, extra || {}));
+	// [형태, 값 객체, 원문, 메뉴에서 고를 글자, 고른 뒤 원문]. 메뉴 후보는 같은 base 의 다른 노트(P·Q·R)가 낸다.
+	const FORMS = [
+		['글', textValue('나중에'), '나중에', '다음 주', '다음 주'],
+		['목록', listValue(['a']), ['a'], 'b', ['b']],
+		['숫자', numberValue(1), 1, '2', 2],
+	];
+	const donors = (extra) => [
+		formEntry('P', textValue('다음 주'), extra && extra(20)),
+		formEntry('Q', listValue(['b']), extra && extra(21)),
+		formEntry('R', numberValue(2), extra && extra(22)),
+	];
+	const sameRaw = (got, want) => JSON.stringify(got) === JSON.stringify(want) && typeof got === typeof want;
+	// 알약 글자는 뷰가 값 객체에서 읽는 그대로다(`readEditableValue` — toString).
+	const readEditableText = (value) => value.toString();
+
+	for (const [label, value, raw, pick, after] of FORMS) {
+		for (const [slotKey, pillCls, slotLabel] of [['checkboxProperty', 'bases-plus-cal-lead-pill', '제목 앞자리'], ['listProperty', 'bases-plus-cal-item-pill', '값 알약']]) {
+			resetStubs();
+			{
+				const m = formEntry('M', value);
+				const others = donors();
+				const mounted = await mountKanban([m, ...others], [kbGroup('진행중', [m, ...others])], { [slotKey]: 'note.완료' }, { properties: ['file.name'], types: D18_TYPES });
+				mounted.frontmatter[m.file.path] = { 완료: raw };
+				const card = kbCards(kbColumns(mounted.containerEl)[0])[0];
+				const pill = card.find(pillCls);
+
+				check(`칸반 ${slotLabel} · ${label} — 알약으로 선다(글리프 아님)`, shown(pill) && gone(card.find('bases-plus-cal-check-box')) && pill.text === readEditableText(value), pill && pill.text);
+				if (pill) pill.bubble('click', { target: pill });
+				const menu = valuePicker();
+				const item = menu ? menu.items.find((it) => it.title === pick) : null;
+				if (item) item.click();
+				await wait();
+				check(`칸반 ${slotLabel} · ${label} — 고른 값을 ${label} 형태로 쓴다`, !!item && sameRaw(mounted.frontmatter[m.file.path].완료, after), JSON.stringify(mounted.frontmatter[m.file.path]));
+				mounted.view.unload();
+			}
+		}
+
+		resetStubs();
+		{
+			const at = dayOfMonth(12);
+			const m = formEntry('M', value, { 'note.start': dateValue(isoOf(at)) });
+			const others = donors((day) => ({ 'note.start': dateValue(isoOf(dayOfMonth(day))) }));
+			const mounted = await mountCalendar([m, ...others], { checkboxProperty: 'note.완료' }, { types: Object.assign({}, CAL_TYPES, D18_TYPES) });
+			mounted.frontmatter[m.file.path] = { 완료: raw };
+			const slot = itemsOn(mounted.containerEl, at)[0];
+			const pill = slot ? slot.el.find('bases-plus-cal-lead-pill') : null;
+
+			check(`달력 제목 앞자리 · ${label} — 알약으로 선다(글리프 아님)`, shown(pill) && gone(slot.el.find('bases-plus-cal-check-box')) && pill.text === readEditableText(value), pill && pill.text);
+			if (pill) pill.bubble('click', { target: pill, button: 0 });
+			const menu = valuePicker();
+			const item = menu ? menu.items.find((it) => it.title === pick) : null;
+			if (item) item.click();
+			await wait();
+			check(`달력 제목 앞자리 · ${label} — 고른 값을 ${label} 형태로 쓴다`, !!item && sameRaw(mounted.frontmatter[m.file.path].완료, after), JSON.stringify(mounted.frontmatter[m.file.path]));
+			mounted.view.unload();
+		}
+	}
+
+	resetStubs();
+	{
+		// 대조 — 값이 참거짓이면 글리프이고 뒤집힌다. 비었으면 등록 타입(체크박스)을 따라 옵션을 켤 때만 선다.
+		const m = formEntry('M', boolValue(false));
+		const e = makeEntry('E', { 'file.file': fileValue('E'), 'note.status': textValue('진행중') });
+		const mounted = await mountKanban([m, e], [kbGroup('진행중', [m, e])], { checkboxProperty: 'note.완료' }, { types: D18_TYPES });
+		const cards = () => kbCards(kbColumns(mounted.containerEl)[0]);
+		check('칸반 제목 앞자리 · 참거짓 — 글리프다 (대조군)', shown(cards()[0].find('bases-plus-cal-check-box')) && gone(cards()[0].find('bases-plus-cal-lead-pill')));
+		check('칸반 제목 앞자리 · 빈 값 — 기본으로 안 선다', gone(cards()[1].find('bases-plus-cal-check-box')) && gone(cards()[1].find('bases-plus-cal-lead-pill')));
+		cards()[0].find('bases-plus-cal-check-box').bubble('click');
+		await wait();
+		check('칸반 제목 앞자리 · 참거짓 — 누르면 뒤집힌다 (대조군)', mounted.frontmatter[m.file.path]?.완료 === true, JSON.stringify(mounted.frontmatter));
+		mounted.view.config.set('checkboxWhenMissing', true);
+		mounted.view.onDataUpdated();
+		check('칸반 제목 앞자리 · 빈 값 — 옵션을 켜면 글리프다', shown(cards()[1].find('bases-plus-cal-check-box')));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 같은 원리의 거꿀 쪽 — 글로 등록된 속성인데 그 노트의 값이 참거짓이면 체크박스 형태다(표 칸은 1.1 부터 그랬다).
+		const m = makeEntry('M', { 'file.file': fileValue('M'), 'note.status': boolValue(false) });
+		const mounted = await mountKanban([m], [kbGroup('진행중', [m])], { checkboxProperty: 'note.status' }, { types: D18_TYPES });
+		const card = kbCards(kbColumns(mounted.containerEl)[0])[0];
+		check('칸반 제목 앞자리 · 글 속성에 참거짓 값 — 글리프다', shown(card.find('bases-plus-cal-check-box')) && gone(card.find('bases-plus-cal-lead-pill')));
+		mounted.frontmatter[m.file.path] = { status: false };
+		card.find('bases-plus-cal-check-box').bubble('click');
+		await wait();
+		check('칸반 제목 앞자리 · 글 속성에 참거짓 값 — 뒤집힌다', mounted.frontmatter[m.file.path].status === true, JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 카드 속성 줄 — 글은 글로 보인다(카드에서 글을 바로 고치는 것은 요구 12 몫이라 아직 고치는 줄이 아니다), 목록은 목록 메뉴다.
+		const t = formEntry('T', textValue('나중에'));
+		const l = formEntry('L', listValue(['a']));
+		const q = formEntry('Q', listValue(['b']));
+		const mounted = await mountKanban([t, l, q], [kbGroup('진행중', [t, l, q])], {}, { properties: ['file.name', 'note.완료'], types: D18_TYPES });
+		const rowOf = (i) => kbCards(kbColumns(mounted.containerEl)[0])[i].findAll('bases-plus-cal-item-prop').filter((el) => !isHidden(el))[0];
+
+		check('카드 속성 줄 · 글 — 글리프가 아니라 글로 보인다', gone(rowOf(0).find('bases-plus-cal-prop-check')) && rowOf(0).find('bases-plus-cal-prop-value').textContent === '나중에', rowOf(0).find('bases-plus-cal-prop-value').textContent);
+		// 1.2 요구 12 — 글 줄도 고치는 줄이다. 체크박스로 뒤집지 않고 **글 입력**이 뜬다(D18 의 형태 판정 그대로).
+		mounted.frontmatter[t.file.path] = { 완료: '나중에' };
+		rowOf(0).find('bases-plus-cal-prop-value').bubble('click');
+		const textEditor = rowOf(0).find('bases-plus-cell-textarea');
+		check('카드 속성 줄 · 글 — 누르면 글 입력이 뜨고 체크박스로 뒤집지 않는다', rowOf(0).hasClass('is-editable') && !!textEditor && mounted.frontmatter[t.file.path].완료 === '나중에',
+			JSON.stringify([rowOf(0).hasClass('is-editable'), !!textEditor, mounted.frontmatter[t.file.path]]));
+		if (textEditor) textEditor.dispatch('keydown', { key: 'Escape' });
+		await wait();
+		mounted.frontmatter[l.file.path] = { 완료: ['a'] };
+		rowOf(1).find('bases-plus-cal-prop-value').bubble('click');
+		const menu = valuePicker();
+		const item = menu ? menu.items.find((it) => it.title === 'b') : null;
+		if (item) item.click();
+		await wait();
+		check('카드 속성 줄 · 목록 — 목록 메뉴로 고르고 배열로 쓴다', !!item && sameRaw(mounted.frontmatter[l.file.path].완료, ['b']), JSON.stringify(mounted.frontmatter[l.file.path]));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 표 칸 — 글은 글 편집기, 목록은 알약 칸, 숫자는 숫자 입력이다. 참거짓·빈 값은 대조군(뒤집힌다).
+		const props = ['file.name', 'note.완료'];
+		const rows = [
+			['글', textValue('나중에'), '나중에'],
+			['글자 true', textValue('true'), 'true'],
+			['목록', listValue(['a']), ['a']],
+			['숫자', numberValue(1), 1],
+			['참거짓', boolValue(false), false],
+			['키 없음', nullValue(), undefined],
+		];
+		const entries = rows.map(([name, value]) => makeEntry(name, { 'file.file': fileValue(name), 'note.완료': value }));
+		const { app, frontmatter } = makeApp('visible', null, { 완료: 'checkbox' });
+		rows.forEach(([, , raw], i) => { frontmatter[entries[i].file.path] = raw === undefined ? {} : { 완료: raw }; });
+		const { view, containerEl } = await mount(app, entries, null, null, props);
+		const cellOf = (i) => cellEls(rowEl(containerEl, i))[1];
+		const fmOfRow = (i) => frontmatter[entries[i].file.path].완료;
+
+		cellOf(0).dispatch('click', { target: plainTarget });
+		const textEditor = cellOf(0).find('bases-plus-cell-input');
+		check('표 칸 · 글 — 글 편집기가 뜨고 원문이 들어 있다', !!textEditor && textEditor.tag === 'textarea' && textEditor.value === '나중에', textEditor && `${textEditor.tag} ${textEditor.value}`);
+		if (textEditor) {
+			textEditor.value = '다음 주';
+			textEditor.dispatch('keydown', { key: 'Enter' });
+		}
+		await wait();
+		check('표 칸 · 글 — 친 글을 글로 쓴다', fmOfRow(0) === '다음 주', JSON.stringify(fmOfRow(0)));
+
+		cellOf(1).dispatch('click', { target: plainTarget });
+		const trueEditor = cellOf(1).find('bases-plus-cell-input');
+		check('표 칸 · 글자 true — 뒤집지 않고 글 편집기다', !!trueEditor && trueEditor.tag === 'textarea' && fmOfRow(1) === 'true', JSON.stringify(fmOfRow(1)));
+		if (trueEditor) trueEditor.dispatch('keydown', { key: 'Escape' });
+		await wait();
+
+		check('표 칸 · 목록 — 알약 칸이다', !!cellOf(2).find('bases-plus-chips'));
+
+		cellOf(3).dispatch('click', { target: plainTarget });
+		const numberEditor = cellOf(3).find('bases-plus-cell-input');
+		check('표 칸 · 숫자 — 숫자 입력이다', !!numberEditor && numberEditor.attrs.type === 'number', numberEditor && JSON.stringify(numberEditor.attrs));
+		if (numberEditor) {
+			numberEditor.value = '3';
+			numberEditor.dispatch('keydown', { key: 'Enter' });
+		}
+		await wait();
+		check('표 칸 · 숫자 — 숫자로 쓴다', fmOfRow(3) === 3, JSON.stringify(fmOfRow(3)));
+
+		cellOf(4).dispatch('click', { target: plainTarget });
+		cellOf(5).dispatch('click', { target: plainTarget });
+		await wait();
+		check('표 칸 · 참거짓 — 뒤집힌다 (대조군)', fmOfRow(4) === true, JSON.stringify(fmOfRow(4)));
+		check('표 칸 · 키 없음 — 등록 타입대로 뒤집힌다 (대조군)', fmOfRow(5) === true, JSON.stringify(fmOfRow(5)));
+		view.unload();
+	}
+
+	console.log('\n[303-1] 체크박스 뒤집기의 막기는 그대로다 — 그린 뒤 원문이 바뀐 경우 (1.2 요구 14 · D18)');
+	/*
+	 * 이제 화면은 값의 형태대로 글리프를 세우므로, 글자가 적힌 노트에서 뒤집기가 불리는 길은 **그린 뒤 원문이 바뀐** 때다
+	 * (다른 곳에서 고쳤는데 아직 다시 그리기 전). 막기는 쓰기 직전 원문을 본다 — 표 칸·카드 속성 줄·칸반·달력 앞자리 넷.
+	 */
+	for (const [label, raw] of [['글', '나중에'], ['숫자', 1], ['목록', ['a']]]) {
+		resetStubs();
+		{
+			const m = formEntry('M', boolValue(false));
+			const mounted = await mountKanban([m], [kbGroup('진행중', [m])], { checkboxProperty: 'note.완료' }, { properties: ['file.name', 'note.완료'], types: D18_TYPES });
+			const card = kbCards(kbColumns(mounted.containerEl)[0])[0];
+			check(`(전제) 칸반 앞자리 ${label} — 그릴 때는 참거짓이라 글리프다`, shown(card.find('bases-plus-cal-check-box')));
+
+			mounted.frontmatter[m.file.path] = { 완료: raw };
+			card.find('bases-plus-cal-check-box').bubble('click');
+			await wait();
+			check(`칸반 앞자리 — 그 뒤 ${label} 로 바뀐 원문을 덮지 않는다`, sameRaw(mounted.frontmatter[m.file.path].완료, raw), JSON.stringify(mounted.frontmatter));
+
+			const row = card.findAll('bases-plus-cal-item-prop').filter((el) => !isHidden(el)).find((el) => el.find('bases-plus-cal-prop-name').text === '완료');
+			if (row) row.find('bases-plus-cal-prop-value').bubble('click');
+			await wait();
+			check(`카드 속성 줄 — 그 뒤 ${label} 로 바뀐 원문을 덮지 않는다`, !!row && sameRaw(mounted.frontmatter[m.file.path].완료, raw), JSON.stringify(mounted.frontmatter));
+			mounted.view.unload();
+		}
+
+		resetStubs();
+		{
+			const at = dayOfMonth(12);
+			const m = formEntry('M', boolValue(false), { 'note.start': dateValue(isoOf(at)) });
+			const mounted = await mountCalendar([m], { checkboxProperty: 'note.완료' }, { types: Object.assign({}, CAL_TYPES, D18_TYPES) });
+			const slot = itemsOn(mounted.containerEl, at)[0];
+			check(`(전제) 달력 앞자리 ${label} — 그릴 때는 참거짓이라 글리프다`, shown(slot.el.find('bases-plus-cal-check-box')));
+
+			mounted.frontmatter[m.file.path] = { 완료: raw };
+			slot.el.find('bases-plus-cal-check-box').bubble('click');
+			await wait();
+			check(`달력 앞자리 — 그 뒤 ${label} 로 바뀐 원문을 덮지 않는다`, sameRaw(mounted.frontmatter[m.file.path].완료, raw), JSON.stringify(mounted.frontmatter));
+			mounted.view.unload();
+		}
+
+		resetStubs();
+		{
+			const m = makeEntry('M', { 'file.file': fileValue('M'), 'note.완료': boolValue(false) });
+			const { app, frontmatter } = makeApp('visible', null, { 완료: 'checkbox' });
+			const { view, containerEl } = await mount(app, [m], null, null, ['file.name', 'note.완료']);
+			frontmatter[m.file.path] = { 완료: raw };
+			cellEls(rowEl(containerEl))[1].dispatch('click', { target: plainTarget });
+			await wait();
+			check(`표 칸 — 그 뒤 ${label} 로 바뀐 원문을 덮지 않는다`, sameRaw(frontmatter[m.file.path].완료, raw), JSON.stringify(frontmatter));
+			view.unload();
+		}
+	}
+
+	console.log('\n[303-2] 숫자·날짜로 등록된 속성에 글이 적힌 칸 — 글로 고친다 (D18 같은 원리)');
+	/*
+	 * 같은 원리를 숫자·날짜 속성에 넓힌 자리다. 전에는 등록 타입의 숫자·날짜 입력이 떠 글자를 빈칸으로 비웠고, 그대로
+	 * 나가면 빈 값 = 속성 삭제로 저장했다(크로미움 149 실측 — 실브라우저 `typed-text-value`). 이제 글 편집기다.
+	 */
+	resetStubs();
+	{
+		const props = ['file.name', 'note.count', 'note.due'];
+		const m = makeEntry('M', { 'file.file': fileValue('M'), 'note.count': textValue('몇 개'), 'note.due': textValue('next week') });
+		const { app, frontmatter } = makeApp('visible', null, { count: 'number', due: 'date' });
+		frontmatter[m.file.path] = { count: '몇 개', due: 'next week' };
+		const { view, containerEl } = await mount(app, [m], null, null, props);
+
+		for (const [i, name, text] of [[1, 'count', '몇 개'], [2, 'due', 'next week']]) {
+			const cell = cellEls(rowEl(containerEl))[i];
+			cell.dispatch('click', { target: plainTarget });
+			const editor = cell.find('bases-plus-cell-input');
+			check(`${name} — 글 편집기가 뜨고 원문이 들어 있다`, !!editor && editor.tag === 'textarea' && editor.value === text, editor && `${editor.tag} ${JSON.stringify(editor.attrs)} ${editor.value}`);
+			if (editor) editor.blur();
+			await wait();
+			check(`${name} — 그대로 나가도 원문이 남는다(지워지지 않는다)`, frontmatter[m.file.path][name] === text, JSON.stringify(frontmatter[m.file.path]));
+		}
+		view.unload();
+	}
+}
+
+/**
+ * 1.2 요구 11 — 칸에 치는 도중 그 노트가 다른 곳에서 바뀌어 다시 그려도 입력이 닫히지 않고 포커스가 남는다.
+ * 1.1 은 갱신마다 행을 전부 다시 붙였고(appendChild), 포커스가 든 행을 옮기는 순간 실물이 blur 를 내 편집기가
+ * 치던 값으로 확정되며 닫혔다. 스텁도 이제 옮기기 blur 를 실물대로 낸다 — 1.1 번들로 돌리면 아래가 빨개진다.
+ */
+async function editSurvivesUpdateTests() {
+	const activeIs = (el) => !!el && global.document.activeElement === el && el.focused === true;
+
+	console.log('\n[304] 표 — 치는 도중 다시 그려도 편집기가 산다 (1.2 요구 11)');
+	resetStubs();
+	{
+		const props = ['file.name', 'note.memo', 'note.due'];
+		const a = makeEntry('Note A', { 'note.memo': textValue('가'), 'note.due': dateValue('2026-08-10') });
+		const b = makeEntry('Note B', { 'note.memo': textValue('나'), 'note.due': dateValue('2026-09-01') });
+		const { app, frontmatter } = makeApp('visible', null, { due: 'date' });
+		const { view, containerEl } = await mount(app, [a, b], null, null, props);
+		const memoCell = () => cellEls(rowEl(containerEl, 1))[1];
+
+		memoCell().dispatch('click', { target: plainTarget });
+		const editor = memoCell().find('bases-plus-cell-input');
+		check('(전제) 글 칸 편집기가 포커스를 쥐었다', activeIs(editor));
+		if (editor) editor.value = '고치는 중';
+
+		// 같은 노트의 새 값 객체가 온다 — 코어가 쿼리를 다시 돌린 것이다.
+		const a2 = makeEntry('Note A', { 'note.memo': textValue('가'), 'note.due': dateValue('2026-08-11') });
+		view.data = { data: [a2, b], properties: props };
+		view.onDataUpdated();
+		await wait();
+		check('글 칸 — 다시 그려도 편집기가 그대로다', !!editor && memoCell().find('bases-plus-cell-input') === editor && editor.value === '고치는 중');
+		check('글 칸 — 포커스가 남는다', activeIs(editor));
+		check('글 칸 — 치던 값이 확정되지 않는다', frontmatter['notes/Note B.md'] === undefined, JSON.stringify(frontmatter));
+		if (editor) editor.blur();
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		const props = ['file.name', 'note.due'];
+		const a = makeEntry('Note A', { 'note.due': dateValue('2026-08-10') });
+		const { app } = makeApp('visible', null, { due: 'date' });
+		const { view, containerEl } = await mount(app, [a], null, null, props);
+		const input = cellEls(rowEl(containerEl))[1].find('bases-plus-date-input');
+
+		input.focus();
+		view.data = { data: [makeEntry('Note A', { 'note.due': dateValue('2026-08-10') })], properties: props };
+		view.onDataUpdated();
+		check('날짜 칸 — 다시 그려도 그 입력에 포커스가 남는다', activeIs(input) && cellEls(rowEl(containerEl))[1].find('bases-plus-date-input') === input);
+		input.blur();
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		/*
+		 * 그 노트의 그룹 값이 다른 곳에서 바뀌었다 — 행 요소는 같은 자리(풀 번호)에 그 노트를 그대로 맡지만, 앞에 있던
+		 * 그룹 헤딩이 빠지며 사이에 풀에 남은 헤딩이 낀다. 행을 옮겨 제자리를 맞추면 blur 가 난다 — 낀 것을 뒤로 보낸다.
+		 */
+		const props = ['file.name', 'note.memo'];
+		const entryOf = (name, memo, status) => makeEntry(name, { 'note.memo': textValue(memo), 'note.status': textValue(status) });
+		const a = entryOf('Note A', '가', '진행중');
+		const b = entryOf('Note B', '나', '완료');
+		const { app, frontmatter } = makeApp('visible');
+		const mounted = await mount(app, [a, b], null, null, props);
+		const { view, containerEl } = mounted;
+		view.config.groupBy = { property: 'note.status', direction: 'ASC' };
+		view.data = {
+			data: [a, b],
+			properties: props,
+			groupedData: [
+				{ key: textValue('진행중'), hasKey: () => true, entries: [a] },
+				{ key: textValue('완료'), hasKey: () => true, entries: [b] },
+			],
+		};
+		view.onDataUpdated();
+
+		const memoCell = () => cellEls(containerEl.findAll('bases-plus-row')[1])[1];
+		memoCell().dispatch('click', { target: plainTarget });
+		const editor = memoCell().find('bases-plus-cell-input');
+		if (editor) editor.value = '고치는 중';
+
+		const b2 = entryOf('Note B', '나', '진행중');
+		view.data = { data: [a, b2], properties: props, groupedData: [{ key: textValue('진행중'), hasKey: () => true, entries: [a, b2] }] };
+		view.onDataUpdated();
+		await wait();
+
+		const order = containerEl.find('bases-plus-rows').children
+			.filter((el) => !isHidden(el) && !el.hasClass('bases-plus-drop-indicator'))
+			.map((el) => (el.hasClass('bases-plus-group-heading') ? 'H' : cellText(el, 0)));
+		check('그룹이 바뀌어도 — 화면 순서가 맞다', order.join('|') === 'H|Note A|Note B', order.join('|'));
+		check('그룹이 바뀌어도 — 편집기가 그대로이고 포커스가 남는다', !!editor && memoCell().find('bases-plus-cell-input') === editor && activeIs(editor));
+		check('그룹이 바뀌어도 — 치던 값이 확정되지 않는다', frontmatter['notes/Note B.md'] === undefined, JSON.stringify(frontmatter));
+		if (editor) editor.blur();
+		view.unload();
+	}
+
+	console.log('\n[305] 타임라인 — 치는 도중 다시 그려도 편집기가 산다 (1.2 요구 11)');
+	resetStubs();
+	{
+		const mounted = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12'), tlEntry('Note B', '2026-08-11')]);
+		const statusCell = () => cellEls(mounted.containerEl.findAll('bases-plus-row').filter((el) => !isHidden(el))[1])[1];
+
+		statusCell().dispatch('click', { target: plainTarget });
+		const editor = statusCell().find('bases-plus-cell-input');
+		check('(전제) 쿼리 행 글 칸 편집기가 포커스를 쥐었다', activeIs(editor));
+		if (editor) editor.value = '고치는 중';
+		mounted.view.onDataUpdated();
+		await wait();
+		check('쿼리 행 글 칸 — 다시 그려도 편집기와 포커스가 남는다', !!editor && statusCell().find('bases-plus-cell-input') === editor && activeIs(editor));
+		check('쿼리 행 글 칸 — 치던 값이 확정되지 않는다', Object.keys(mounted.frontmatter).length === 0, JSON.stringify(mounted.frontmatter));
+		if (editor) editor.blur();
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		/*
+		 * 타임라인이 "사이에 낀 것을 뒤로 보내기" 에 기대는 자리(교차 검토 지적 3 · 낮음). 위쪽 부모 A 의 연관 행이 다른 곳의
+		 * 변경으로 사라지면(A 의 링크가 지워짐) 그 줄은 떼기 전까지 A 와 B 사이에 남는다 — B 를 제자리에 맞추려고 옮기면
+		 * B 에서 치던 편집기가 blur 로 확정된다. 낀 줄을 뒤로 보내야 B 가 안 움직인다.
+		 */
+		const mounted = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12'), tlEntry('Note B', '2026-08-11')], { showOutlinks: true });
+		linkVault(mounted, { 'notes/Note A.md': ['notes/Child A.md'] });
+		mounted.view.onDataUpdated();
+		tlLinkToggle(mounted.containerEl).dispatch('click');
+		const rowB = () => mounted.containerEl.findAll('bases-plus-row').filter((el) => !isHidden(el) && !el.hasClass('is-linked'))[1];
+		check('(전제) A 의 연관 행이 A 와 B 사이에 펼쳐졌다', tlLinkedRows(mounted.containerEl).length === 1);
+
+		cellEls(rowB())[1].dispatch('click', { target: plainTarget });
+		const editor = cellEls(rowB())[1].find('bases-plus-cell-input');
+		if (editor) editor.value = '고치는 중';
+		mounted.app.metadataCache.resolvedLinks['notes/Note A.md'] = {};
+		mounted.view.onDataUpdated();
+		await wait();
+		check('위쪽 부모의 연관 행이 사라지는 갱신 — B 의 편집기와 포커스가 남는다', !!editor && cellEls(rowB())[1].find('bases-plus-cell-input') === editor && activeIs(editor));
+		check('위쪽 부모의 연관 행이 사라지는 갱신 — 치던 값이 확정되지 않는다', Object.keys(mounted.frontmatter).length === 0, JSON.stringify(mounted.frontmatter));
+		check('연관 행은 사라졌다', tlLinkedRows(mounted.containerEl).length === 0);
+		if (editor) editor.blur();
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		const mounted = await mountLinkedEdit();
+		const input = linkedInput(linkedRowOf(mounted, 'Child A'), 'note.start');
+		check('(전제) 연관 행 날짜 칸이 입력이다', !!input);
+		if (input) {
+			input.focus();
+			const before = JSON.stringify(mounted.frontmatter);
+			mounted.view.onDataUpdated();
+			await wait();
+			check('연관 행 날짜 칸 — 다시 그려도 그 입력에 포커스가 남는다', activeIs(input) && linkedInput(linkedRowOf(mounted, 'Child A'), 'note.start') === input);
+			check('연관 행 날짜 칸 — 다시 그리기가 값을 쓰지 않는다', JSON.stringify(mounted.frontmatter) === before, JSON.stringify(mounted.frontmatter));
+			input.blur();
+		}
+		mounted.view.unload();
+	}
+}
+
+/**
+ * 1.2 요구 24 — 달력 태스크를 눌러도 노트가 안 열린다. 원인 둘(실브라우저로 둘 다 재현):
+ *   ① 태스크는 base 결과의 모든 노트에서 모으는데, 누를 때 파일을 찾는 표에는 시작 날짜가 있는 노트만 담았다
+ *   ② 갱신마다 주·칩 요소를 다시 붙였다 — 누름과 뗌 사이에 다시 그리면 click 이 아예 오지 않았다(스텁은 click 을
+ *      다시 겨누지 않아 여기서는 "다시 그려도 요소를 옮기지 않는다" 는 구조로 지킨다. 진짜 클릭은 실브라우저 `calendar-task-open`)
+ * 끈 직후 250ms 클릭 삼키기는 원인이 아니다 — 파일 칩을 실제로 끈 뒤에만 서고(`finishDrag` 의 moved), 태스크는 끌기가 시작되지 않는다.
+ */
+async function calendarTaskOpenTests() {
+	console.log('\n[306] 달력 — 시작 날짜가 없는 노트의 태스크도 눌러서 연다 (1.2 요구 24)');
+
+	/** A 는 시작 날짜가 있고 B 는 없다. 둘 다 기한 태스크 하나씩. */
+	async function mountTwo(stored) {
+		const a = calEntry('A 노트', isoOf(dayOfMonth(2)));
+		const b = makeEntry('B 노트', { 'file.file': fileValue('B 노트'), 'note.status': textValue('진행중') });
+		const mounted = await mountCalendar([a, b], Object.assign({ showTasks: 'both', itemsPerDay: '6', openMode: 'tab' }, stored));
+		const lines = { [a.file.path]: `- [ ] A 할 일 📅 ${isoOf(dayOfMonth(12))}`, [b.file.path]: `- [ ] B 할 일 📅 ${isoOf(dayOfMonth(13))}` };
+		for (const path of Object.keys(lines)) {
+			mounted.app.vault.contents[path] = lines[path];
+			mounted.app.metadataCache.caches[path] = { listItems: [{ task: ' ', position: { start: { line: 0 } } }] };
+		}
+		mounted.view.data = new BasesQueryResult([a, b], CAL_PROPS);
+		mounted.view.onDataUpdated();
+		await new Promise((resolve) => setTimeout(resolve, 260));
+		return Object.assign({ a, b }, mounted);
+	}
+	const taskSlot = (mounted, date) => itemsOn(mounted.containerEl, date).find((slot) => slot.taskEl) || null;
+
+	for (const kinds of ['both', 'tasks']) {
+		resetStubs();
+		const mounted = await mountTwo({ showTasks: kinds });
+		const slotA = taskSlot(mounted, dayOfMonth(12));
+		const slotB = taskSlot(mounted, dayOfMonth(13));
+		check(`(전제·${kinds}) 두 노트의 태스크가 선다`, !!slotA && !!slotB && taskTextOf(slotB) === 'B 할 일', JSON.stringify([slotA && taskTextOf(slotA), slotB && taskTextOf(slotB)]));
+		if (!slotA || !slotB) { mounted.view.unload(); continue; }
+
+		slotA.el.dispatch('click', { button: 0 });
+		await wait();
+		check(`${kinds} — 시작 날짜가 있는 노트의 태스크를 누르면 연다 (대조군)`, mounted.opened.tabs.length === 1 && mounted.opened.tabs[0].file.path === mounted.a.file.path, JSON.stringify(mounted.opened.tabs.map((tab) => tab.file.path)));
+
+		slotB.el.dispatch('click', { button: 0 });
+		await wait();
+		check(`${kinds} — 시작 날짜가 없는 노트의 태스크를 누르면 연다`, mounted.opened.tabs.length === 2 && mounted.opened.tabs[1].file.path === mounted.b.file.path, JSON.stringify(mounted.opened.tabs.map((tab) => tab.file.path)));
+
+		slotB.el.dispatch('contextmenu');
+		const menu = Menu.instances[Menu.instances.length - 1];
+		check(`${kinds} — 그 태스크의 우클릭 메뉴가 뜬다`, !!menu && menu.items.length === 1 && menu.items[0].title === 'Open with Bases Plus');
+		// 날짜 없는 노트를 기억해도 파일 칩은 생기지 않는다 — 열 수 있게만 한다.
+		check(`${kinds} — 시작 날짜가 없는 노트는 파일 칩으로 서지 않는다`, mounted.containerEl.findAll('bases-plus-cal-item-text').filter((el) => !isHidden(el) && el.text === 'B 노트').length === 0);
+		mounted.view.unload();
+	}
+
+	console.log('\n[307] 달력 — 같은 데이터로 다시 그려도 주·칩 요소를 옮기지 않는다 (1.2 요구 24)');
+	resetStubs();
+	{
+		const mounted = await mountTwo();
+		const gridEl = mounted.containerEl.find('bases-plus-cal-grid');
+		let moves = 0;
+		const watch = (el) => {
+			const original = el.insertBefore.bind(el);
+			el.insertBefore = (child, ref) => { if (child.parent) moves++; return original(child, ref); };
+		};
+		watch(gridEl);
+		calWeeks(mounted.containerEl).forEach(watch);
+
+		mounted.view.onDataUpdated();
+		check('다시 그려도 붙어 있는 주·칩을 다시 붙이지 않는다', moves === 0, `옮김 ${moves}`);
+		const slot = taskSlot(mounted, dayOfMonth(13));
+		check('(전제) 다시 그린 뒤에도 태스크가 그대로다', !!slot && taskTextOf(slot) === 'B 할 일');
+		mounted.view.unload();
+	}
+}
+
+/**
+ * 1.2 요구 35 — 첫 열 자동 폭이 펼친 연관 행 이름을 재지 않아 긴 이름이 잘렸다. 연관 행은 행 풀 밖이라
+ * 재는 자리(`intrinsicWidth`)가 `this.rows` 만 돌았다. 진짜 글자 폭은 실브라우저 `timeline-linked-width` 가 잰다.
+ */
+async function linkedNameWidthTests() {
+	console.log('\n[308] 타임라인 — 펼친 연관 행의 이름도 첫 열 자동 폭이 잰다 (1.2 요구 35)');
+	resetStubs();
+	{
+		const props = ['file.name', 'note.status', 'note.start'];
+		const mounted = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')], { showOutlinks: true }, { properties: props });
+		linkVault(mounted, { 'notes/Note A.md': ['notes/Child with a longer name.md'] });
+		mounted.view.onDataUpdated();
+
+		const parentRow = () => mounted.containerEl.findAll('bases-plus-row').find((el) => !el.hasClass('is-linked') && !isHidden(el));
+		const linkedRow = () => tlLinkedRows(mounted.containerEl)[0] || null;
+		const firstFlex = () => headerEls(mounted.containerEl)[0].style.flex;
+		// 레이아웃이 없는 하네스라 "내용 폭" 을 심는다 — 머리 60 · 쿼리 이름 80 · 연관 이름(들여쓰기 포함) 180.
+		const seed = () => {
+			headerEls(mounted.containerEl)[0].offsetWidth = 60;
+			cellEls(parentRow())[0].offsetWidth = 80;
+			if (linkedRow()) cellEls(linkedRow())[0].offsetWidth = 180;
+		};
+
+		seed();
+		mounted.view.onDataUpdated();
+		check('(전제) 접혀 있으면 쿼리 이름 폭이다', firstFlex() === '0 0 80px', firstFlex());
+
+		tlLinkToggle(mounted.containerEl).dispatch('click');
+		seed();
+		mounted.view.onDataUpdated();
+		check('(전제) 연관 행이 펼쳐졌다', !!linkedRow());
+		check('펼치면 첫 열이 연관 이름 폭까지 넓어진다', firstFlex() === '0 0 180px', firstFlex());
+		check('쿼리 행·연관 행의 첫 칸이 같은 폭이다', !!linkedRow() && cellEls(parentRow())[0].style.flex === '0 0 180px' && cellEls(linkedRow())[0].style.flex === '0 0 180px',
+			`${cellEls(parentRow())[0].style.flex} | ${linkedRow() && cellEls(linkedRow())[0].style.flex}`);
+
+		// 접으면 — 그 줄은 이번 갱신에 안 쓰여(재기 뒤에 떼어 낸다) 재는 데서 빠진다.
+		tlLinkToggle(mounted.containerEl).dispatch('click');
+		check('접으면 쿼리 이름 폭으로 돌아온다', firstFlex() === '0 0 80px', firstFlex());
+
+		/*
+		 * 그리기 밖에서 다시 재는 길(교차 검토 지적 1) — 열 경계를 끌지 않고 눌렀다 떼면 굳혔던 폭을 되돌리고 내용 맞춤을
+		 * 다시 얹는다(`onResizeEnd` → `applyWidths`). 더블클릭(폭 되돌리기)도 그 두 번 누름 뒤 `commitWidths` 로 다시 잰다.
+		 * 그때 "이번 갱신에 세운 연관 행" 목록은 이미 비어 있어 연관 이름이 빠졌다(실브라우저 199 → 72px).
+		 */
+		tlLinkToggle(mounted.containerEl).dispatch('click');
+		seed();
+		mounted.view.onDataUpdated();
+		check('(전제) 다시 펼쳐 연관 이름 폭이다', firstFlex() === '0 0 180px', firstFlex());
+		const resizer = resizerEl(mounted.containerEl, 0);
+		resizer.dispatch('pointerdown', { pointerId: 81, button: 0, clientX: 100 });
+		resizer.dispatch('pointerup', { pointerId: 81, clientX: 100 });
+		check('열 경계를 누르고 떼기만 해도 연관 이름 폭을 지킨다', firstFlex() === '0 0 180px', firstFlex());
+		resizer.dispatch('dblclick', { button: 0 });
+		check('폭을 되돌린(더블클릭) 뒤에도 연관 이름 폭이다', firstFlex() === '0 0 180px' && mounted.config.stored.columnSize === undefined,
+			`${firstFlex()} · columnSize=${JSON.stringify(mounted.config.stored.columnSize)}`);
+		// 그리기 밖에서도 접은 줄은 빠진다 — 떼어 낸 줄(attached 거짓)은 재지 않는다.
+		tlLinkToggle(mounted.containerEl).dispatch('click');
+		resizer.dispatch('pointerdown', { pointerId: 82, button: 0, clientX: 100 });
+		resizer.dispatch('pointerup', { pointerId: 82, clientX: 100 });
+		check('접은 뒤 누르고 떼면 쿼리 이름 폭이다', firstFlex() === '0 0 80px', firstFlex());
+
+		// 이름 칸을 사용자가 정했으면 그 값이 먼저다 — 잰 값으로 덮지 않는다.
+		tlLinkToggle(mounted.containerEl).dispatch('click');
+		mounted.config.stored.columnSize = { 'file.name': 120 };
+		mounted.view.onDataUpdated();
+		check('정한 폭은 그대로다', firstFlex() === '0 0 120px', firstFlex());
+		mounted.view.unload();
+	}
+}
+
+/**
+ * 교차 검토 지적 2 — 값 메뉴(제목 앞 알약·오른쪽 알약)가 노트 속성이 아닌 것에도 열려, 이름만 떼어 프론트매터에
+ * 그 키를 새로 쓰거나 같은 이름의 노트 속성을 덮었다(1.1 부터). 딸린 것 — 고른 값이 늘 글자로 써졌다(`3` → `"5"`).
+ */
+async function valueMenuTests() {
+	console.log('\n[309] 값 메뉴 — 노트 속성이 아닌 것(file.*·formula.*)에는 아무것도 쓰지 않는다 (교차 검토 지적 2)');
+	const nonNote = [
+		['file.folder', textValue('notes'), textValue('other'), 'folder'],
+		['formula.status', textValue('계산 A'), textValue('계산 B'), 'status'],
+	];
+
+	for (const [property, valueA, valueB, bareKey] of nonNote) {
+		for (const [slotKey, pillCls, label] of [['checkboxProperty', 'bases-plus-cal-lead-pill', '제목 앞'], ['listProperty', 'bases-plus-cal-item-pill', '오른쪽']]) {
+			// 칸반
+			resetStubs();
+			{
+				const a = makeEntry('A', { 'file.file': fileValue('A'), 'note.status': textValue('진행중'), [property]: valueA });
+				const b = makeEntry('B', { 'file.file': fileValue('B'), 'note.status': textValue('진행중'), [property]: valueB });
+				const mounted = await mountKanban([a, b], [kbGroup('진행중', [a, b])], { [slotKey]: property, openMode: 'tab' }, { properties: ['file.name', property] });
+				mounted.frontmatter[a.file.path] = { status: '진행중' };
+				const before = JSON.stringify(mounted.frontmatter);
+				const pill = kbCards(kbColumns(mounted.containerEl)[0])[0].find(pillCls);
+				const menusBefore = Menu.instances.length;
+
+				if (pill) pill.bubble('click', { target: pill });
+				await wait();
+				check(`칸반 ${label} 알약 ${property} — 값 메뉴를 열지 않는다`, Menu.instances.length === menusBefore && valuePicker() === null, String(Menu.instances.length - menusBefore));
+				// 뷰의 메뉴 통로를 바로 불러도(공용 모듈의 막기) 쓰지 않는다.
+				mounted.view.openValueMenu(a, property, { type: 'click' });
+				(Menu.instances.slice(menusBefore)[0] || { items: [] }).items.forEach((item) => item.click && item.click());
+				await wait();
+				check(`칸반 ${label} 알약 ${property} — 프론트매터를 건드리지 않는다(${bareKey} 키 없음)`, JSON.stringify(mounted.frontmatter) === before, JSON.stringify(mounted.frontmatter));
+				check(`칸반 ${label} 알약 ${property} — 누름은 카드 열기로 간다`, mounted.opened.tabs.length === 1 && mounted.opened.tabs[0].file.path === a.file.path, JSON.stringify(mounted.opened.tabs.map((tab) => tab.file.path)));
+				mounted.view.unload();
+			}
+
+			// 달력
+			resetStubs();
+			{
+				const at = dayOfMonth(9);
+				const a = makeEntry('A', { 'file.file': fileValue('A'), 'note.start': dateValue(isoOf(at)), 'note.status': textValue('진행중'), [property]: valueA });
+				const b = makeEntry('B', { 'file.file': fileValue('B'), 'note.start': dateValue(isoOf(dayOfMonth(20))), 'note.status': textValue('진행중'), [property]: valueB });
+				const mounted = await mountCalendar([a, b], { [slotKey]: property, openMode: 'tab' }, { properties: ['file.name', property] });
+				mounted.frontmatter[a.file.path] = { status: '진행중' };
+				const before = JSON.stringify(mounted.frontmatter);
+				const slot = itemsOn(mounted.containerEl, at)[0];
+				const pill = slot ? slot.el.find(pillCls) : null;
+				const menusBefore = Menu.instances.length;
+
+				if (pill) pill.bubble('click', { target: pill, button: 0 });
+				await wait();
+				check(`달력 ${label} 알약 ${property} — 값 메뉴를 열지 않는다`, Menu.instances.length === menusBefore && valuePicker() === null, String(Menu.instances.length - menusBefore));
+				mounted.view.openValueMenu(a, property, { type: 'click' });
+				(Menu.instances.slice(menusBefore)[0] || { items: [] }).items.forEach((item) => item.click && item.click());
+				await wait();
+				check(`달력 ${label} 알약 ${property} — 프론트매터를 건드리지 않는다(${bareKey} 키 없음)`, JSON.stringify(mounted.frontmatter) === before, JSON.stringify(mounted.frontmatter));
+				check(`달력 ${label} 알약 ${property} — 누름은 칩 열기로 간다`, mounted.opened.tabs.length === 1 && mounted.opened.tabs[0].file.path === a.file.path, JSON.stringify(mounted.opened.tabs.map((tab) => tab.file.path)));
+				mounted.view.unload();
+			}
+		}
+	}
+
+	console.log('\n[310] 값 메뉴 — 고른 값을 그 속성의 타입대로 쓴다 (교차 검토 지적 2 딸린 것)');
+	const typed = [
+		['숫자', 'note.priority', { priority: 'number' }, numberValue(3), numberValue(5), '5', 5],
+		['체크박스', 'note.완료', { 완료: 'checkbox' }, boolValue(false), boolValue(true), 'true', true],
+		['목록', 'note.tags', { tags: 'multitext' }, listValue(['a']), listValue(['b']), 'b', ['b']],
+		['글', 'note.memo', { memo: 'text' }, textValue('12'), textValue('34'), '34', '34'],
+		/*
+		 * 목록으로 등록된 속성에 글자 하나(`stage: 진행중`)는 목록 형태다(표-4 · 1.2 마스터 결정 D23). 표 칸은 알약 판정이 먼저
+		 * 잡아 이 예외(`resolveEditableKind` 의 `registered !== 'list'`)가 효력을 내는 곳은 값 메뉴와 카드 속성 줄뿐이다 —
+		 * 그 줄을 지워도 다른 검사가 다 통과했다(2차 교차 검토 지적 B).
+		 */
+		['목록 등록 · 글자 하나', 'note.stage', { stage: 'multitext' }, textValue('진행중'), listValue(['완료']), '완료', ['완료']],
+	];
+	for (const [label, property, types, valueA, valueB, pick, expected] of typed) {
+		const name = property.slice(5);
+		for (const view of ['칸반', '달력']) {
+			resetStubs();
+			const a = makeEntry('A', { 'file.file': fileValue('A'), 'note.start': dateValue(isoOf(dayOfMonth(9))), 'note.status': textValue('진행중'), [property]: valueA });
+			const b = makeEntry('B', { 'file.file': fileValue('B'), 'note.start': dateValue(isoOf(dayOfMonth(20))), 'note.status': textValue('진행중'), [property]: valueB });
+			const mounted = view === '칸반'
+				? await mountKanban([a, b], [kbGroup('진행중', [a, b])], { listProperty: property }, { properties: ['file.name'], types: Object.assign({}, KB_TYPES, types) })
+				: await mountCalendar([a, b], { listProperty: property }, { properties: ['file.name'], types: Object.assign({}, CAL_TYPES, types) });
+			const pill = view === '칸반'
+				? kbCards(kbColumns(mounted.containerEl)[0])[0].find('bases-plus-cal-item-pill')
+				: (itemsOn(mounted.containerEl, dayOfMonth(9))[0] || { el: { find: () => null } }).el.find('bases-plus-cal-item-pill');
+			if (pill) pill.bubble('click', { target: pill, button: 0 });
+			const menu = valuePicker();
+			const item = menu ? menu.items.find((it) => it.title === pick) : null;
+			if (item) item.click();
+			await wait();
+			const got = (mounted.frontmatter[a.file.path] || {})[name];
+			check(`${view} ${label} 속성 — "${pick}" 을 고르면 ${JSON.stringify(expected)} 로 쓴다`, JSON.stringify(got) === JSON.stringify(expected) && typeof got === typeof expected,
+				`${JSON.stringify(got)} (${typeof got})`);
+			mounted.view.unload();
+		}
+	}
+}
+
+/**
+ * 날짜를 끌거나 눌러 쓰는 길은 **노트 속성에만** 쓴다. 달력은 `Start date` 에
+ * `file.ctime` 같은 파일 날짜를 일부러 남기고(달력 기준 564행), 타임라인 날짜 옵션은 거르지 않는다. 그 날짜를 끌면
+ * `writeValue` 가 접두를 떼고 이름만 써 프론트매터에 `ctime` 키가 새로 생기거나, 수식 이름과 같은 노트 속성을 덮었다.
+ * 한 몸짓이 바꾸는 값 중 하나라도 쓸 수 없으면 아무것도 쓰지 않는다 — 통째 이동에서 시작만 쓰면 기간이 바뀐다.
+ */
+async function nonNoteDateWriteTests() {
+	console.log('\n[311] 달력 — 노트 속성이 아닌 시작·종료 날짜는 손잡이를 끌어도 쓰지 않는다');
+	resetStubs();
+	{
+		const at = dayOfMonth(10);
+		const entry = makeEntry('A', { 'file.file': fileValue('A'), 'file.ctime': dateValue(isoOf(at)), 'note.status': textValue('진행중') });
+		const mounted = await mountCalendar([entry], { startDate: 'file.ctime', endDate: '' });
+		layoutCalendar(mounted.containerEl);
+		const slot = itemsOn(mounted.containerEl, at)[0];
+		const handle = slot ? slot.el.findAll('bases-plus-cal-handle').find((el) => el.hasClass('mod-start')) : null;
+
+		if (handle && !isHidden(handle)) {
+			grabAt(mounted.containerEl, handle, at, 1);
+			dragTo(mounted.containerEl, dayOfMonth(8), 1);
+			dropAt(mounted.containerEl, dayOfMonth(8), 1);
+			await wait();
+		}
+		check('시작이 file.ctime — 프론트매터에 ctime 을 쓰지 않는다', JSON.stringify(mounted.frontmatter) === '{}', JSON.stringify(mounted.frontmatter));
+		const after = itemsOn(mounted.containerEl, at)[0];
+		check('시작이 file.ctime — 칩은 원래 날짜에 남는다', !!after && itemTextOf(after) === 'A', JSON.stringify(itemsOn(mounted.containerEl, at).map(itemTextOf)));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 시작은 노트 속성, 종료가 수식(이름 end — 같은 이름의 노트 속성이 있다)이다. 끝을 끌면 그 노트의 end 를 덮었다.
+		const from = weekSafeFrom();
+		const to = dayOfMonth(from.getDate() + 2);
+		const entry = makeEntry('A', { 'file.file': fileValue('A'), 'note.start': dateValue(isoOf(from)), 'formula.end': dateValue(isoOf(to)), 'note.status': textValue('진행중') });
+		const mounted = await mountCalendar([entry], { startDate: 'note.start', endDate: 'formula.end' });
+		mounted.frontmatter[entry.file.path] = { start: isoOf(from), end: '노트의 end' };
+		layoutCalendar(mounted.containerEl);
+		const slot = itemsOn(mounted.containerEl, from)[0];
+		const handle = slot ? slot.el.findAll('bases-plus-cal-handle').find((el) => el.hasClass('mod-end')) : null;
+
+		if (handle && !isHidden(handle)) {
+			grabAt(mounted.containerEl, handle, to, 2);
+			dragTo(mounted.containerEl, dayOfMonth(to.getDate() + 1), 2);
+			dropAt(mounted.containerEl, dayOfMonth(to.getDate() + 1), 2);
+			await wait();
+		}
+		check('종료가 수식 — 같은 이름의 노트 속성(end)을 덮지 않는다', mounted.frontmatter[entry.file.path].end === '노트의 end', JSON.stringify(mounted.frontmatter));
+
+		// 대조 — 시작 손잡이는 노트 속성이라 쓴다. 하루 뒤로 — 표본(weekSafeFrom)은 시작부터 사흘이 한 주 안이라 어느 달에도 같다.
+		const startHandle = itemsOn(mounted.containerEl, from)[0].el.findAll('bases-plus-cal-handle').find((el) => el.hasClass('mod-start'));
+		const later = dayOfMonth(from.getDate() + 1);
+		grabAt(mounted.containerEl, startHandle, from, 3);
+		dragTo(mounted.containerEl, later, 3);
+		dropAt(mounted.containerEl, later, 3);
+		await wait();
+		check('(대조) 노트 속성인 시작은 쓴다', mounted.frontmatter[entry.file.path].start === isoOf(later) && mounted.frontmatter[entry.file.path].end === '노트의 end', JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+
+	console.log('\n[312] 타임라인 — 노트 속성이 아닌 시작·종료 날짜는 끌어도 눌러도 쓰지 않는다');
+	const tlBarOf = (mounted, name) => {
+		const row = mounted.containerEl.findAll('bases-plus-row').find((el) => !el.hasClass('is-linked') && !isHidden(el) && cellText(el, 0) === name);
+		return row ? row.find('bases-plus-tl-bar') : null;
+	};
+	resetStubs();
+	{
+		const entry = makeEntry('A', { 'file.file': fileValue('A'), 'file.ctime': dateValue('2026-08-10'), 'note.end': dateValue('2026-08-12'), 'note.status': textValue('진행중') });
+		const mounted = await mountTimeline([entry], { startDate: 'file.ctime', endDate: 'note.end' });
+		mounted.frontmatter[entry.file.path] = { end: '2026-08-12' };
+		const bar = tlBarOf(mounted, 'A');
+		const leftBefore = bar ? px(bar, 'left') : null;
+		check('(전제) 시작이 file.ctime 인 막대가 선다', !!bar && !isHidden(bar));
+
+		// 통째 이동 — 시작(파일 날짜)과 종료(노트)를 함께 바꾸는 몸짓이라 하나라도 못 쓰면 아무것도 안 쓴다.
+		if (bar) dragBy(bar, 91, 100, UNIT_PX * 2);
+		await wait();
+		check('통째 이동 — ctime 을 쓰지 않는다', mounted.frontmatter[entry.file.path].ctime === undefined, JSON.stringify(mounted.frontmatter));
+		check('통째 이동 — 종료만 옮겨 기간을 바꾸지 않는다', mounted.frontmatter[entry.file.path].end === '2026-08-12', JSON.stringify(mounted.frontmatter));
+		const barAfter = tlBarOf(mounted, 'A');
+		check('통째 이동 — 막대가 원래 자리로 돌아온다', !!barAfter && px(barAfter, 'left') === leftBefore, `${leftBefore} → ${barAfter && px(barAfter, 'left')}`);
+
+		// 시작 손잡이 — 시작만 바꾸는 몸짓이다.
+		const startHandle = barAfter ? barAfter.findAll('bases-plus-tl-bar-handle').find((el) => el.hasClass('mod-start')) : null;
+		if (startHandle) dragBy(startHandle, 92, 100, -UNIT_PX);
+		await wait();
+		check('시작 손잡이 — ctime 을 쓰지 않는다', mounted.frontmatter[entry.file.path].ctime === undefined, JSON.stringify(mounted.frontmatter));
+
+		// 대조 — 끝 손잡이는 노트 속성(end)만 바꾸므로 쓴다. 바뀌지 않은 시작(파일 날짜)은 건드리지 않는다.
+		const endHandle = tlBarOf(mounted, 'A').findAll('bases-plus-tl-bar-handle').find((el) => el.hasClass('mod-end'));
+		dragBy(endHandle, 93, 300, UNIT_PX);
+		await wait();
+		check('(대조) 끝 손잡이 — 노트 속성인 종료는 쓴다', mounted.frontmatter[entry.file.path].end === '2026-08-13' && mounted.frontmatter[entry.file.path].ctime === undefined, JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 시작이 수식(이름 start — 같은 이름의 노트 속성이 있다). 그 수식이 빈 노트의 빈 트랙을 누르면 노트의 start 를 덮었다.
+		const entry = makeEntry('A', { 'file.file': fileValue('A'), 'note.status': textValue('진행중') });
+		const mounted = await mountTimeline([entry], { startDate: 'formula.start', endDate: '' });
+		mounted.frontmatter[entry.file.path] = { start: '노트의 start' };
+		const trackEl = tlTracks(mounted.containerEl)[0];
+
+		trackEl.dispatch('click', { button: 0, clientX: UNIT_PX * 3 });
+		await wait();
+		check('빈 트랙 클릭 — 시작이 수식이면 같은 이름의 노트 속성(start)을 덮지 않는다', mounted.frontmatter[entry.file.path].start === '노트의 start', JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 연관 행 — 쿼리 밖 파일이라도 같은 쓰기 길이다. 시작이 file.ctime 이면 연관 막대를 끌어도 쓰지 않는다.
+		const mounted = await mountLinkedEdit({ stored: { startDate: 'file.ctime', endDate: 'note.end' }, expand: false });
+		const before = JSON.stringify(mounted.frontmatter);
+		tlLinkToggle(mounted.containerEl).dispatch('click');
+		const rowC = linkedRowOf(mounted, 'Child C');
+		const trackC = rowC ? rowC.find('bases-plus-tl-track') : null;
+		if (trackC) trackC.dispatch('click', { button: 0, clientX: UNIT_PX * 3 });
+		await wait();
+		check('연관 행 빈 트랙 — 시작이 file.ctime 이면 쓰지 않는다', JSON.stringify(mounted.frontmatter) === before, JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+}
+
+/**
+ * 1.2 마스터 결정 D24(물을 것 7 ⓐ) — 쓸 수 없는 값을 바꾸는 몸짓은 처음부터 막는다. 쓸 수 없는 손잡이는 세우지 않고,
+ * 통째 이동을 못 하는 막대는 누르면 열리기만 하며, 빈 트랙 누르기도 받지 않는다. 종료가 노트 속성이면 끝 손잡이는 남는다.
+ * 쓰기 쪽 막기([311]·[312])는 그대로 최후 방어다.
+ */
+async function lockedDateGestureTests() {
+	const handleShown = (el, cls, mod) => {
+		const handle = el ? el.findAll(cls).find((h) => h.hasClass(mod)) : null;
+		return !!handle && !isHidden(handle);
+	};
+
+	console.log('\n[313] 달력 — 쓸 수 없는 시작·종료에는 손잡이를 세우지 않는다 (1.2 D24)');
+	for (const [label, stored, values, expectStart, expectEnd] of [
+		['시작 file.ctime · 종료 노트', { startDate: 'file.ctime', endDate: 'note.end' }, (from, to) => ({ 'file.ctime': dateValue(isoOf(from)), 'note.end': dateValue(isoOf(to)) }), false, true],
+		['시작 노트 · 종료 수식', { startDate: 'note.start', endDate: 'formula.end' }, (from, to) => ({ 'note.start': dateValue(isoOf(from)), 'formula.end': dateValue(isoOf(to)) }), true, false],
+		['시작 노트 · 종료 노트 (대조)', { startDate: 'note.start', endDate: 'note.end' }, (from, to) => ({ 'note.start': dateValue(isoOf(from)), 'note.end': dateValue(isoOf(to)) }), true, true],
+	]) {
+		resetStubs();
+		const from = weekSafeFrom();
+		const to = dayOfMonth(from.getDate() + 2);
+		const entry = makeEntry('A', Object.assign({ 'file.file': fileValue('A'), 'note.status': textValue('진행중') }, values(from, to)));
+		const mounted = await mountCalendar([entry], stored);
+		const slot = itemsOn(mounted.containerEl, from)[0];
+		const el = slot ? slot.el : null;
+		check(`${label} — 시작 손잡이 ${expectStart ? '선다' : '없다'}`, handleShown(el, 'bases-plus-cal-handle', 'mod-start') === expectStart);
+		check(`${label} — 끝 손잡이 ${expectEnd ? '선다' : '없다'}`, handleShown(el, 'bases-plus-cal-handle', 'mod-end') === expectEnd);
+		mounted.view.unload();
+	}
+
+	console.log('\n[314] 타임라인 — 쓸 수 없는 몸짓은 처음부터 막는다 (1.2 D24)');
+	const rowOf = (mounted, name) => mounted.containerEl.findAll('bases-plus-row').find((el) => !el.hasClass('is-linked') && !isHidden(el) && cellText(el, 0) === name);
+	for (const [label, stored, values, expect] of [
+		// expect: [시작 손잡이, 끝 손잡이, 옮길 수 있음]
+		['시작 file.ctime · 종료 노트(기간)', { startDate: 'file.ctime', endDate: 'note.end' }, { 'file.ctime': dateValue('2026-08-10'), 'note.end': dateValue('2026-08-12') }, [false, true, false]],
+		['시작 노트 · 종료 수식(기간)', { startDate: 'note.start', endDate: 'formula.end' }, { 'note.start': dateValue('2026-08-10'), 'formula.end': dateValue('2026-08-12') }, [true, false, false]],
+		['시작 노트 · 종료 수식(점 — 종료 값 없음)', { startDate: 'note.start', endDate: 'formula.end' }, { 'note.start': dateValue('2026-08-10') }, [true, false, true]],
+		['시작 노트 · 종료 안 정함', { startDate: 'note.start', endDate: '' }, { 'note.start': dateValue('2026-08-10') }, [false, false, true]],
+		['시작 노트 · 종료 노트 (대조)', { startDate: 'note.start', endDate: 'note.end' }, { 'note.start': dateValue('2026-08-10'), 'note.end': dateValue('2026-08-12') }, [true, true, true]],
+	]) {
+		resetStubs();
+		const entry = makeEntry('A', Object.assign({ 'file.file': fileValue('A'), 'note.status': textValue('진행중') }, values));
+		const mounted = await mountTimeline([entry], stored);
+		const row = rowOf(mounted, 'A');
+		const point = !!row && !isHidden(row.find('bases-plus-tl-point'));
+		const shape = point ? row.find('bases-plus-tl-point') : row && row.find('bases-plus-tl-bar');
+		const handleCls = point ? 'bases-plus-tl-point-handle' : 'bases-plus-tl-bar-handle';
+		const [expectStart, expectEnd, expectMove] = expect;
+
+		check(`${label} — 시작 손잡이 ${expectStart ? '선다' : '없다'}`, handleShown(shape, handleCls, 'mod-start') === expectStart);
+		check(`${label} — 끝 손잡이 ${expectEnd ? '선다' : '없다'}`, handleShown(shape, handleCls, 'mod-end') === expectEnd);
+		check(`${label} — ${expectMove ? '옮길 수 있다' : '옮길 수 없다는 표식(커서)'}`, !!shape && shape.hasClass('is-locked') === !expectMove);
+
+		if (!expectMove && shape) {
+			// 끌어도 따라가지 않고 쓰지 않는다. 움직이지 않고 떼면 열린다.
+			const leftBefore = px(shape, 'left');
+			shape.dispatch('pointerdown', { pointerId: 95, clientX: 100 });
+			shape.dispatch('pointermove', { pointerId: 95, clientX: 100 + UNIT_PX * 2 });
+			const during = px(shape, 'left');
+			shape.dispatch('pointerup', { pointerId: 95, clientX: 100 + UNIT_PX * 2 });
+			await wait();
+			check(`${label} — 끌어도 따라가지 않고 아무것도 안 쓴다`, during === leftBefore && Object.keys(mounted.frontmatter).length === 0 && Modal.instances.length === 0,
+				`left ${leftBefore} → ${during} · ${JSON.stringify(mounted.frontmatter)} · 모달 ${Modal.instances.length}`);
+			shape.dispatch('pointerdown', { pointerId: 96, clientX: 100 });
+			shape.dispatch('pointerup', { pointerId: 96, clientX: 100 });
+			await wait();
+			check(`${label} — 누르면 열린다`, Modal.instances.length === 1);
+		}
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		// 빈 트랙 — 시작이 노트 속성이 아니면 누르기를 받지 않는다(가로채지도 않는다).
+		const entry = makeEntry('A', { 'file.file': fileValue('A'), 'note.status': textValue('진행중') });
+		const mounted = await mountTimeline([entry], { startDate: 'formula.start', endDate: '' });
+		const evt = tlTracks(mounted.containerEl)[0].dispatch('click', { button: 0, clientX: UNIT_PX * 3 });
+		await wait();
+		check('빈 트랙 — 시작이 수식이면 누르기를 받지 않는다', !evt.defaultPrevented && Object.keys(mounted.frontmatter).length === 0, JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+}
+
+/**
+ * 2차 교차 검토 지적 A(1.1 부터) — 진행중 규칙으로 오늘까지 늘린 막대는 **종료 값이 없다**(1.1 달력-6 "늘린 것은 실제 값이
+ * 아니다"). 그런데 늘린 끝이 몸짓에서 실제 종료로 읽혀, 통째로 옮기거나 시작 손잡이를 끌면 사용자가 정한 적 없는 종료가
+ * 써졌다. 종료가 수식이면 D24 판정이 그 막대를 잠갔다(시작만 옮기면 되는 막대인데). 타임라인 기준 C3 "통째로 옮겼을 때는
+ * 종료를 만들지 않는다" · 403행 "종료 값이 있는 막대에서만".
+ */
+async function extendedBarGestureTests() {
+	console.log('\n[316] 타임라인 — 오늘까지 늘린 막대는 종료가 없는 것으로 다룬다 (2차 교차 검토 지적 A)');
+	// 오늘 기준 열흘 전 시작 — 실행 날짜가 바뀌어도 "오늘 전에 시작해 아직 진행중" 이라는 뜻이 같다.
+	const now = new Date();
+	const past = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 10);
+	const shifted = (days) => new Date(past.getFullYear(), past.getMonth(), past.getDate() + days);
+	const rowOf = (mounted) => mounted.containerEl.findAll('bases-plus-row').find((el) => !el.hasClass('is-linked') && !isHidden(el) && cellText(el, 0) === 'A');
+
+	const mountExtended = async (endDate) => {
+		const entry = makeEntry('A', { 'file.file': fileValue('A'), 'note.start': dateValue(isoOf(past)), 'note.status': textValue('진행중') });
+		const mounted = await mountTimeline([entry], { startDate: 'note.start', endDate, inProgressProperty: 'note.status', inProgressValue: '진행중' });
+		mounted.frontmatter[entry.file.path] = { start: isoOf(past), status: '진행중' };
+		return Object.assign(mounted, { entry, bar: () => (rowOf(mounted) ? rowOf(mounted).find('bases-plus-tl-bar') : null) });
+	};
+
+	for (const [label, endDate] of [['종료 노트 속성', 'note.end'], ['종료 수식', 'formula.end']]) {
+		resetStubs();
+		{
+			const mounted = await mountExtended(endDate);
+			const bar = mounted.bar();
+			check(`(전제) ${label} — 오늘까지 늘린 막대다`, !!bar && bar.hasClass('is-open-ended'));
+			check(`${label} — 늘린 막대는 잠그지 않는다(시작만 옮기면 된다)`, !!bar && !bar.hasClass('is-locked'));
+
+			if (bar) dragBy(bar, 97, 100, UNIT_PX * 2);
+			await wait();
+			const moved = mounted.frontmatter[mounted.entry.file.path];
+			check(`${label} — 통째로 옮기면 시작만 옮기고 종료를 만들지 않는다`, moved.start === isoOf(shifted(2)) && moved.end === undefined, JSON.stringify(moved));
+			mounted.view.unload();
+		}
+
+		resetStubs();
+		{
+			const mounted = await mountExtended(endDate);
+			const startHandle = mounted.bar() ? mounted.bar().findAll('bases-plus-tl-bar-handle').find((el) => el.hasClass('mod-start')) : null;
+			check(`(전제) ${label} — 늘린 막대에도 시작 손잡이는 선다`, !!startHandle && !isHidden(startHandle));
+			if (startHandle) dragBy(startHandle, 98, 100, -UNIT_PX);
+			await wait();
+			const handled = mounted.frontmatter[mounted.entry.file.path];
+			check(`${label} — 시작 손잡이를 끌면 시작만 쓰고 종료를 만들지 않는다`, handled.start === isoOf(shifted(-1)) && handled.end === undefined, JSON.stringify(handled));
+			mounted.view.unload();
+		}
+	}
+}
+
+/**
+ * 2차 교차 검토 지적 C — 쓰기 쪽 최후 방어 셋은 화면 막기(D24) 뒤라 화면 조작으로는 닿지 않는다. 그 방어선이 지워져도
+ * 알 수 있게 뷰 메서드를 바로 부른다. 화면 막기가 미래에 새는 경우를 대비해 남겨 둔 줄들이다.
+ */
+async function writeGuardDirectTests() {
+	console.log('\n[317] 쓰기 쪽 최후 방어 — 화면 막기 뒤를 바로 부른다 (2차 교차 검토 지적 C)');
+	resetStubs();
+	{
+		// 타임라인 writeDates — 시작이 파일 날짜인 막대의 통째 이동을 바로 부른다. 막기가 없으면 종료만 옮겨 써진다.
+		const entry = makeEntry('A', { 'file.file': fileValue('A'), 'file.ctime': dateValue('2026-08-10'), 'note.end': dateValue('2026-08-12'), 'note.status': textValue('진행중') });
+		const mounted = await mountTimeline([entry], { startDate: 'file.ctime', endDate: 'note.end' });
+		const track = mounted.view.tracks.find((item) => item.file && item.file.path === entry.file.path);
+		check('(전제) 그 막대의 트랙이 있다', !!track && !!track.start && !!track.end);
+		if (track) {
+			const day = 86400000;
+			await mounted.view.writeDates(track, new Date(track.start.getTime() + 2 * day), new Date(track.end.getTime() + 2 * day), true, { start: track.start, end: track.end });
+		}
+		check('타임라인 writeDates — 쓸 수 없는 시작을 바꾸는 이동은 아무것도 쓰지 않는다(종료만 옮기지 않는다)', Object.keys(mounted.frontmatter).length === 0, JSON.stringify(mounted.frontmatter));
+		mounted.view.unload();
+	}
+
+	resetStubs();
+	{
+		const at = dayOfMonth(10);
+		const entry = makeEntry('A', { 'file.file': fileValue('A'), 'file.ctime': dateValue(isoOf(at)), 'note.status': textValue('진행중') });
+		const mounted = await mountCalendar([entry], { startDate: 'file.ctime', endDate: '' });
+		layoutCalendar(mounted.containerEl);
+
+		// 달력 writeDates — 시작 손잡이 몸짓의 결과를 바로 넘긴다.
+		await mounted.view.writeDates({ itemId: entry.file.path, fromStart: at, fromEnd: at }, { start: dayOfMonth(8), end: at });
+		check('달력 writeDates — 쓸 수 없는 시작은 쓰지 않는다', Object.keys(mounted.frontmatter).length === 0, JSON.stringify(mounted.frontmatter));
+
+		// 달력 onDragStart — 감춘 시작 손잡이에 누름이 닿아도 끌기를 시작하지 않는다.
+		const slot = itemsOn(mounted.containerEl, at)[0];
+		const handle = slot ? slot.el.findAll('bases-plus-cal-handle').find((el) => el.hasClass('mod-start')) : null;
+		check('(전제) 시작 손잡이는 감춰져 있다', !!handle && isHidden(handle));
+		if (handle) handle.dispatch('pointerdown', { pointerId: 99, button: 0, clientX: 10, clientY: 10 });
+		check('달력 onDragStart — 쓸 수 없는 시작의 손잡이로는 끌기가 시작되지 않는다', mounted.view.drag === null, JSON.stringify(mounted.view.drag && mounted.view.drag.kind));
+		mounted.view.unload();
+	}
+}
+
+async function optionGroupTests() {
+	console.log('\n[406] 1.2 요구 29 · 3차 — 다섯 뷰 옵션 묶음: 같은 이름·같은 차례, 같은 칸은 같은 묶음, 저장 키는 그대로');
+	resetStubs();
+	{
+		const { app } = makeApp('visible');
+		const table = await mount(app, [makeEntry('Note A')]);
+		const timeline = await mountTimeline([tlEntry('Note A', '2026-08-10', '2026-08-12')]);
+		const graph = await mountGraph([gEntry('Note A', '2026-08-01', 40)]);
+		const kanban = await mountKanban([kbEntry('A', '진행중')], [kbGroup('진행중', [kbEntry('A', '진행중')])]);
+		const calendar = await mountCalendar([calEntry('Note A', isoOf(dayOfMonth(10)))], {});
+		const registrations = {
+			calendar: calendar.registration,
+			kanban: kanban.registration,
+			table: table.registration,
+			timeline: timeline.registration,
+			graph: graph.registration,
+		};
+		const views = Object.keys(registrations);
+		const lists = {};
+		for (const view of views) lists[view] = registrations[view].options(makeConfig());
+		// 최상위 모양 — 칸은 키, 묶음은 `[이름]`. 코어는 묶음을 접은 채 세우므로 묶지 않은 칸만 바로 보인다.
+		const shape = (list) => list.map((o) => (o.type === 'group' ? `[${o.displayName}]` : o.key)).join(',');
+		check('달력 최상위 — 날짜 둘·열기 방식, 그다음 묶음 다섯', shape(lists.calendar) === 'startDate,endDate,openMode,[Display],[Items],[Editing],[Tasks],[In progress]', shape(lists.calendar));
+		check('칸반 최상위 — 열기 방식·그룹 대상 속성, 그다음 묶음 셋', shape(lists.kanban) === 'openMode,groupValueProperty,[Display],[Items],[Editing]', shape(lists.kanban));
+		check('표 최상위 — 열기 방식·그룹 대상 속성, 그다음 묶음 둘', shape(lists.table) === 'openMode,groupValueProperty,[Display],[Order]', shape(lists.table));
+		check('타임라인 최상위 — 날짜 둘·열기 방식·그룹 대상 속성, 그다음 묶음 다섯', shape(lists.timeline) === 'startDate,endDate,openMode,groupValueProperty,[Display],[Items],[Order],[Links],[In progress]', shape(lists.timeline));
+		check('그래프 최상위 — X 속성·열기 방식, 그다음 묶음 둘', shape(lists.graph) === 'xProperty,openMode,[Display],[Y axis]', shape(lists.graph));
+
+		// 다섯 뷰를 맞댄다 — 같은 키의 칸은 어느 뷰에서나 같은 묶음에 선다(한쪽만 옮기면 여기서 갈린다, 팀 결정 7).
+		const groupOf = (list) => {
+			const out = {};
+			for (const o of list) {
+				if (o.type === 'group') for (const item of o.items) out[item.key] = o.displayName;
+				else out[o.key] = '(묶지 않음)';
+			}
+			return out;
+		};
+		const maps = {};
+		for (const view of views) maps[view] = groupOf(lists[view]);
+		const shared = [];
+		const conflicts = [];
+		views.forEach((a, i) => views.slice(i + 1).forEach((b) => {
+			for (const key of Object.keys(maps[a])) {
+				if (!(key in maps[b])) continue;
+				shared.push(`${key}@${a}/${b}`);
+				if (maps[a][key] !== maps[b][key]) conflicts.push(`${key} ${a}=${maps[a][key]} ${b}=${maps[b][key]}`);
+			}
+		}));
+		const sharedCalendarKanban = Object.keys(maps.kanban).filter((key) => key in maps.calendar);
+		// 칸반에는 `Color by` 가 없다 — 달력과 같이 쓰는 칸은 여섯이다.
+		check('(전제) 달력·칸반이 같이 쓰는 칸이 여섯이다', sharedCalendarKanban.length === 6, sharedCalendarKanban.join(','));
+		// 표·타임라인(표의 칸 일곱), 달력·타임라인(날짜·색·진행중), 다섯 뷰의 열기 방식까지 — 맞댈 짝이 실제로 있다(지금 28쌍).
+		check('(전제) 뷰끼리 같이 쓰는 칸이 스무 쌍 이상이다', shared.length >= 20, String(shared.length));
+		check('같은 키의 칸은 다섯 뷰 어디서나 같은 묶음이다', conflicts.length === 0, conflicts.join(' | '));
+		// 키는 달라도 같은 일(제목을 몇 줄로)을 하는 칸이다.
+		check('달력 `Wrap item text` 와 칸반 `Title lines` 가 같은 묶음이다', maps.calendar.wrapItems === 'Items' && maps.kanban.titleLines === 'Items', `${maps.calendar.wrapItems}/${maps.kanban.titleLines}`);
+		// 키는 달라도 같은 일(목록을 몇 개씩 끊을지)을 하는 칸이다.
+		check('표 `Row limit` 과 칸반 `Card limit` 이 같은 묶음이다', maps.table.rowLimit === 'Display' && maps.kanban.cardLimit === 'Display', `${maps.table.rowLimit}/${maps.kanban.cardLimit}`);
+
+		/*
+		 * 묶음 차례는 다섯 뷰 공용 한 줄(`OPTION_GROUPS` 의 차례)이다 — 뷰는 그중 쓰는 것만 고른다. 그래서 어느 두 뷰를 놓고 봐도
+		 * 같이 가진 묶음은 같은 차례로 선다. 여기 줄은 viewConfig.ts 의 차례 그대로다.
+		 */
+		const CANONICAL = ['Display', 'Items', 'Editing', 'Order', 'Y axis', 'Tasks', 'Links', 'In progress'];
+		const names = (list) => list.filter((o) => o.type === 'group').map((o) => o.displayName);
+		const disorder = views.filter((view) => {
+			const at = names(lists[view]).map((name) => CANONICAL.indexOf(name));
+			return at.some((index, i) => index === -1 || (i > 0 && index <= at[i - 1]));
+		});
+		check('묶음 이름은 정한 목록 안에 있고 다섯 뷰 모두 그 차례로 선다', disorder.length === 0, disorder.map((view) => `${view}: ${names(lists[view]).join('|')}`).join(' / '));
+
+		/*
+		 * 묶지 않는 칸은 그 뷰에서 꼭 먼저 봐야 하는 것만 — 정하지 않으면 빈 화면인 칸(날짜, X 속성), 가장 자주 바꾸는 칸(열기 방식),
+		 * 보일 때는 그것 없이 못 옮기는 칸(그룹 대상 속성). 묶음은 그 뒤에 모인다(묶지 않은 칸 사이에 섞이지 않는다).
+		 */
+		const TOP = ['startDate', 'endDate', 'xProperty', 'openMode', 'groupValueProperty'];
+		const strayTop = views.filter((view) => lists[view].some((o) => o.type !== 'group' && TOP.indexOf(o.key) === -1));
+		check('묶지 않는 칸은 날짜·X 속성·열기 방식·그룹 대상 속성뿐이다', strayTop.length === 0, strayTop.map((view) => shape(lists[view])).join(' / '));
+		const mixed = views.filter((view) => {
+			const first = lists[view].findIndex((o) => o.type === 'group');
+			return first !== -1 && lists[view].slice(first).some((o) => o.type !== 'group');
+		});
+		check('묶음은 묶지 않은 칸 뒤에 모인다', mixed.length === 0, mixed.join(','));
+		const groups = views.flatMap((view) => lists[view]).filter((o) => o.type === 'group');
+		check('빈 묶음이 없고 묶음 안에 묶음이 없다', groups.every((o) => o.items.length > 0 && o.items.every((item) => item.type !== 'group')));
+
+		/*
+		 * 저장 키는 정한 목록과 같다 — 키가 바뀌면 쓰던 base 의 설정이 안 읽힌다. 묶음은 키를 갖지 않는다.
+		 * 칸반은 묶기 전(7ce2cd4) 목록에서 `colorBy` 를 빼고 `cardHeight` 를 더했다.
+		 * 표·타임라인·그래프는 묶기 전(4242a29) 목록 그대로다.
+		 */
+		const before = {
+			calendar: 'startDate,endDate,inProgressProperty,inProgressValue,calendarView,itemsPerDay,weekStart,wrapItems,showTasks,taskNoteName,colorBy,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,openMode',
+			kanban: 'openMode,cardLimit,cardsPerColumn,titleLines,cardHeight,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,groupValueProperty',
+			table: 'openMode,rowLimit,pageSize,groupSize,manualOrderEnabled,groupOrderEnabled,groupValueProperty',
+			timeline: 'startDate,endDate,inProgressProperty,inProgressValue,openMode,rowLimit,pageSize,groupSize,manualOrderEnabled,groupOrderEnabled,groupValueProperty,colorBy,barLabel1,barLabel2,barLabel3,barLabel,showOutlinks,showBacklinks',
+			graph: 'xProperty,xWindow,yUnits,yRange,yMin,yMax,plotHeight,showDots,missingValues,openMode',
+		};
+		for (const view of views) {
+			const keys = flatOptions(lists[view]).map((o) => o.key);
+			check(`${view} — 저장 키가 정한 목록과 같다`, keys.slice().sort().join(',') === before[view].split(',').sort().join(','), keys.join(','));
+			check(`${view} — 키가 겹치지 않는다`, new Set(keys).size === keys.length, keys.join(','));
+			check(`${view} — 묶음에는 키가 없다`, lists[view].every((o) => o.type !== 'group' || o.key === undefined));
+		}
+		/*
+		 * 이번에 묶은 세 뷰는 칸의 종류·기본값까지 묶기 전과 같다 — 묶음은 그릇일 뿐 칸을 바꾸지 않는다.
+		 * 서명은 묶기 전 번들(4242a29)에서 칸마다 `키:종류:기본값` 을 뽑아 적었다.
+		 */
+		const signatures = {
+			table: 'groupOrderEnabled:toggle:false,groupSize:text:,groupValueProperty:property:,manualOrderEnabled:toggle:false,openMode:dropdown:"modal",pageSize:text:,rowLimit:dropdown:"all"',
+			timeline: 'barLabel:multitext:,barLabel1:property:,barLabel2:property:,barLabel3:property:,colorBy:property:,endDate:property:,groupOrderEnabled:toggle:false,groupSize:text:,groupValueProperty:property:,inProgressProperty:property:,inProgressValue:text:,manualOrderEnabled:toggle:false,openMode:dropdown:"modal",pageSize:text:,rowLimit:dropdown:"all",showBacklinks:toggle:,showOutlinks:toggle:,startDate:property:',
+			graph: 'missingValues:dropdown:"break",openMode:dropdown:"modal",plotHeight:text:,showDots:dropdown:"auto",xProperty:property:,xWindow:text:,yMax:text:,yMin:text:,yRange:dropdown:"zero",yUnits:multitext:',
+		};
+		for (const view of Object.keys(signatures)) {
+			const signature = flatOptions(lists[view])
+				.map((o) => `${o.key}:${o.type}:${o.default === undefined ? '' : JSON.stringify(o.default)}`)
+				.sort()
+				.join(',');
+			check(`${view} — 칸의 종류·기본값이 묶기 전과 같다`, signature === signatures[view].split(',').sort().join(','), signature);
+		}
+
+		/*
+		 * 코어 감춤 — 묶음은 자기 `shouldHide` 가 참이거나 안의 칸이 **모두** 감춰지면 통째로 감춰진다(설치본 1.15.1 app.js
+		 * 오프셋 2203718 `updateHiddenOptions`). 감춤 조건이 걸린 칸(태스크 노트 이름, 체크박스 하위, 열당 카드 수, 행 수 칸 둘,
+		 * 예전 막대 글자 칸)이 감춰져도 묶음은 남아야 한다 — 같은 묶음에 늘 보이는 칸이 있다.
+		 */
+		const coreHides = (o) => (o.type === 'group' ? !!(o.shouldHide && o.shouldHide()) || o.items.every((item) => !!(item.shouldHide && item.shouldHide())) : !!(o.shouldHide && o.shouldHide()));
+		for (const [view, stored] of [
+			['calendar', { showTasks: 'files' }],
+			['kanban', { cardLimit: 'all' }],
+			['table', { rowLimit: 'all' }],
+			['timeline', { rowLimit: 'all' }],
+			['graph', {}],
+		]) {
+			const list = registrations[view].options(makeConfig({ stored }));
+			const hidden = list.filter((o) => o.type === 'group' && coreHides(o)).map((o) => o.displayName);
+			check(`${view} — 감춤 칸이 감춰져도 묶음은 통째로 사라지지 않는다`, hidden.length === 0, hidden.join(','));
+		}
+
+		// 한국어 화면 — 묶음 이름이 옮겨진다(표시·항목·편집·링크는 코어 어휘, 순서·Y축은 묶음 안 칸 이름에서 — i18n.ts 의 근거 주석).
+		stub.setLanguage('ko');
+		const koNames = (registration) => names(registration.options(makeConfig())).join('|');
+		check('한국어 묶음 이름 — 달력', koNames(calendar.registration) === '표시|항목|편집|태스크|진행중', koNames(calendar.registration));
+		check('한국어 묶음 이름 — 칸반', koNames(kanban.registration) === '표시|항목|편집', koNames(kanban.registration));
+		check('한국어 묶음 이름 — 표', koNames(table.registration) === '표시|순서', koNames(table.registration));
+		check('한국어 묶음 이름 — 타임라인', koNames(timeline.registration) === '표시|항목|순서|링크|진행중', koNames(timeline.registration));
+		check('한국어 묶음 이름 — 그래프', koNames(graph.registration) === '표시|Y축', koNames(graph.registration));
+		stub.setLanguage('en');
+		for (const view of [table, timeline, graph, kanban, calendar]) view.view.unload();
+	}
+}
+
+async function lintStyleTests() {
+	console.log('\n[407] 41 — 고정 값 인라인·!important 를 걷은 자리: 재는 동안만 인라인 폭을 걷고 되돌린다');
+	resetStubs();
+	{
+		const props = ['file.name', 'note.status', 'note.due'];
+		const { app } = makeApp('visible');
+		const { view, containerEl } = await mount(app, [makeEntry('A')], null, null, props);
+		seedWidths(containerEl, [120, 80, 60]);
+		view.onDataUpdated();
+		check('(전제) 첫 열에 내용 폭 인라인이 섰다', headerEls(containerEl)[0].style.flex === '0 0 120px', headerEls(containerEl)[0].style.flex);
+
+		// 한 번 넓어진 열 — 인라인 400 이 남아 있다. 실물에서 인라인은 `is-measuring` 클래스 규칙을 늘 이긴다.
+		headerEls(containerEl)[0].setCssStyles({ flex: '0 0 400px' });
+		let during = null;
+		const table = containerEl.find('bases-plus-table');
+		const addClass = table.addClass.bind(table);
+		table.addClass = (...cls) => {
+			if (cls.indexOf('is-measuring') !== -1) during = headerEls(containerEl).map((el) => el.style.flex);
+			addClass(...cls);
+		};
+		view.onDataUpdated();
+		check('재는 순간 재는 칸의 인라인 폭이 비어 있다', !!during && during[0] === '' && during[1] === '', JSON.stringify(during));
+		check('재고 나면 내용 폭으로 다시 선다', headerEls(containerEl)[0].style.flex === '0 0 120px', headerEls(containerEl)[0].style.flex);
+		check('재기가 끝나면 표식이 남지 않는다', table.hasClass('is-measuring') === false);
+		check('styles.css 에 !important 가 없다(공식 CSS lint)', readStyles().replace(/\/\*[\s\S]*?\*\//g, '').indexOf('!important') === -1);
+		view.unload();
 	}
 }

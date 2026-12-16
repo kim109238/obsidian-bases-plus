@@ -1,5 +1,6 @@
 import { AbstractInputSuggest, parsePropertyId, setIcon } from 'obsidian';
 import type { App, BasesEntry, BasesPropertyId, TFile } from 'obsidian';
+import { valueTypeOf } from '../shared/renderValue';
 
 /**
  * 셀에서 바로 프론트매터 값을 고친다(마스터 명시 요구, 실기동 3차).
@@ -127,9 +128,22 @@ export function registeredPropertyType(app: App, property: BasesPropertyId | nul
 }
 
 /**
- * 무슨 입력으로 고칠지 정한다. 값이 있으면 그 값의 타입(공개 `Value.type`)이 우선이고,
- * **값이 비어 있으면** 등록된 속성 타입을 본다 — 빈 날짜 칸에 달력이 뜨는 경로가 이것이다.
+ * 체크박스로 등록된 속성인지 — 제목 앞자리(`Before title`)가 글리프인지 알약인지를 가른다. 안 고른 자리(null)는
+ * 체크박스가 아니다. **포함 판정**이다 — 등록 타입이 곧 체크박스 여부라 빼는 목록을 세지 않는다.
+ * 달력과 칸반이 이 한 함수를 본다(칸반 기준 F 7·8번 — 두 뷰의 거동이 같아야 한다).
+ */
+export function isCheckboxProperty(app: App, property: BasesPropertyId | null): boolean {
+	return property !== null && registeredPropertyType(app, property) === 'checkbox';
+}
+
+/**
+ * 무슨 입력으로 고칠지 정한다 — 곧 **그 노트의 값이 지금 어떤 형태인가**다. 값이 있으면 그 값의 타입(공개
+ * `Value.type`)이 우선이고, **값이 비어 있으면** 등록된 속성 타입을 본다 — 빈 날짜 칸에 달력이 뜨는 경로가 이것이다.
  * 빈 칸이 편집이 안 되던 것은 앞서, 빈 칸의 타입을 못 찾던 것은 여기서 고쳤다.
+ *
+ * 등록 타입과 값 형태가 어긋나면 **값 형태를 따른다**(1.2 마스터 결정 D18 — "해당 속성 형태로. 목록형태면 그렇게,
+ * 텍스트 형태면 그렇게"). 코어도 값 객체를 등록 타입이 아니라 원문의 형태로 만든다(1.15.1 app.js 오프셋 1950458
+ * `fromFrontMatter` — 글자는 링크·URL·날짜를 시도한 뒤 글자다).
  */
 export function resolveEditableKind(
 	app: App,
@@ -153,7 +167,46 @@ export function resolveEditableKind(
 	// 문자열·링크·URL 등은 저장된 원문(`[[노트]]` 형태 포함)을 그대로 고친다.
 	if (!isEmptyValueType(valueType) && valueType !== 'string') return 'text';
 
-	return registeredKind(app, parsePropertyId(property).name) ?? 'text';
+	const registered = registeredKind(app, parsePropertyId(property).name);
+
+	/*
+	 * **글자 값은 글로 고친다** — 등록 타입이 체크박스·숫자·날짜여도 그렇다(D18). 그 편집기들은 글을 담지 못한다:
+	 * 체크박스는 글을 `true` 로 덮고(1.2 요구 14 의 가드가 막았다), 숫자·날짜 입력은 글자를 빈칸으로 비워 나가는 순간
+	 * 빈 값 = 속성 삭제로 저장했다(크로미움 149 실측 — `due: "next week"` 가 지워졌다).
+	 * 목록 속성에 글자 하나로 적힌 값만 목록이다 — 코어도 알약 하나로 감싸고 고치면 목록이 된다(표-4).
+	 * 빈 글자는 고칠 원문이 없어 등록 타입을 따른다.
+	 */
+	if (valueType === 'string' && current.trim() !== '' && registered !== 'list') return 'text';
+
+	return registered ?? 'text';
+}
+
+/**
+ * 그 노트의 그 칸이 **체크박스 형태**인가 — 값이 참거짓이거나, 비었는데 체크박스로 등록된 속성이다. 제목 앞자리가
+ * 글리프로 설지와 뒤집기를 받을지를 이것으로 가른다(D18 — 등록 타입이 아니라 값의 형태). 노트 속성만이다 —
+ * 파일 속성·수식은 뒤집어 쓸 자리가 없다.
+ */
+export function isCheckboxForm(app: App, entry: BasesEntry, property: BasesPropertyId | null): boolean {
+	if (!isEditableProperty(property)) return false;
+
+	return resolveEditableKind(app, property, valueTypeOf(entry, property), readEditableValue(entry, property)) === 'checkbox';
+}
+
+/**
+ * 고른 글자를 **그 칸의 형태대로** 바꾼다 — 목록이면 배열, 숫자면 숫자, 체크박스면 참거짓, 그 밖은 글자다.
+ * 글자가 그 형태로 안 읽히면 글자 그대로다(값을 지어내지 않는다). 값 메뉴가 쓴다.
+ */
+export function valueInForm(kind: EditableKind, text: string): unknown {
+	if (kind === 'list') return [text];
+
+	if (kind === 'number') {
+		const parsed = Number(text);
+		return text.trim() !== '' && Number.isFinite(parsed) ? parsed : text;
+	}
+
+	if (kind === 'checkbox' && (text === 'true' || text === 'false')) return text === 'true';
+
+	return text;
 }
 
 /**
@@ -267,7 +320,9 @@ function fitToContent(inputEl: HTMLElement): void {
 	const measurable = inputEl as unknown as { scrollHeight?: unknown };
 	if (typeof measurable.scrollHeight !== 'number') return;
 
-	inputEl.setCssStyles({ height: 'auto' });
+	// 인라인 높이를 비우면 CSS 의 `height: auto` 로 돌아간다 — 편집기가 서는 두 자리(표 칸 `.bases-plus-cell-textarea`,
+	// 카드 속성 줄 `.bases-plus-cal-prop-value .bases-plus-cell-input`) 모두 styles.css 가 auto 를 준다. 고정 값은 인라인에 쓰지 않는다(공식 lint).
+	inputEl.setCssStyles({ height: '' });
 	inputEl.setCssStyles({ height: `${measurable.scrollHeight}px` });
 }
 
@@ -410,8 +465,8 @@ export interface ChipCellRequest {
 	/** 입력칸에 포커스가 들고 남을 때. 호출부가 그동안 이 셀을 다시 그리지 않게 표시한다. */
 	onFocusChange: (focused: boolean) => void;
 	/**
-	 * 지금 이 base 에서 그 속성이 쓴 값들 — 입력칸의 제안 목록이 된다(표-2). 호출부가 넘기지 않으면
-	 * 제안을 붙이지 않는다.
+	 * 입력칸의 제안 목록이 될 값들(표-2) — 표는 이 base 안 값과 볼트 노트들이 쓴 값을 넘긴다(1.2 요구 8).
+	 * 호출부가 넘기지 않으면 제안을 붙이지 않는다.
 	 */
 	suggestValues?: () => string[];
 	/**
@@ -480,6 +535,11 @@ export function renderChipCell(request: ChipCellRequest): HTMLElement {
 						// 편집 모드 없이 그 자리에서 지우고 바로 저장한다.
 						items.splice(index, 1);
 						redraw();
+						/*
+						 * 지운 뒤 칸이 쉬고 있으면(x 를 누르면 포커스가 입력칸에서 알약으로 갔다가 그 알약과 함께 떨어진다) 쉬는 모습으로 —
+						 * 그대로 두면 줄어든 칸 끝으로 깎인 자리에 남아 첫 알약 앞이 잘려 보인다(`…료 ×` 와 같은 꼴, 교차 검토 지적 1).
+						 */
+						if (!inputFocused) containerEl.scrollLeft = 0;
 						void save();
 					},
 					(pillEl) => editPill(index, pillEl)
@@ -488,6 +548,23 @@ export function renderChipCell(request: ChipCellRequest): HTMLElement {
 		);
 		containerEl.appendChild(inputEl);
 		redrawing = false;
+	};
+
+	/**
+	 * 알약을 붙이거나 뗀 뒤 입력칸에 포커스를 돌려준다 — **칸은 우리가 민다**(1.2 2차 확인 — 타임라인 연관 행에서 값을 고르자 알약이
+	 * `…료 ×` 로 잘려 보이고, 스크롤해야 제자리로 왔다). 그냥 `focus()` 는 브라우저가 입력칸(최소 4ch)을 보이게 하려고 칸을 가로로
+	 * 밀어, 방금 붙인 알약 앞쪽이 칸 밖으로 나갔다 — 크로미움 149 실측, 80px 칸에서 scrollLeft 0 → 25, 알약 [-25, 28]. 칸을 떠나도
+	 * 그대로였고 다시 그려야 0 으로 돌아왔다.
+	 *
+	 * 미는 양 — 마지막(방금 붙인) 알약의 앞머리가 보이는 한에서 입력칸 첫 글자 자리가 보이게. 둘 다 못 담는 좁은 칸이면 알약이
+	 * 이긴다 — 더 치면 브라우저가 캐럿을 따라 민다(같은 실측 — 치자 0 → 66).
+	 */
+	const refocus = (): void => {
+		inputEl.focus({ preventScroll: true });
+
+		const last = pillEls[pillEls.length - 1];
+		const caret = inputEl.offsetLeft + CARET_ROOM - containerEl.clientWidth;
+		containerEl.scrollLeft = last ? Math.max(0, Math.min(caret, last.offsetLeft)) : 0;
 	};
 
 	/**
@@ -551,8 +628,8 @@ export function renderChipCell(request: ChipCellRequest): HTMLElement {
 	};
 
 	/*
-	 * 예전에 쓴 값을 보며 고른다(표-2). 후보는 **이 base 안에서 그 속성이 쓴 값**이다 — 볼트 전역 후보는
-	 * 비공개 API(`getFrontmatterPropertyValuesForKey`)라 쓰지 않는다(공개 대안으로).
+	 * 예전에 쓴 값을 보며 고른다(표-2). 후보는 호출부가 정한다 — 표는 이 base 안 값에 볼트 노트들이 쓴 값까지
+	 * 넘긴다(1.2 요구 8, 공개 경로로 모은다 — `vaultValues.ts`).
 	 * 팝업 자체는 공개 `AbstractInputSuggest` 라 코어 제안 목록과 같은 모습·같은 키보드 조작이다.
 	 */
 	if (request.suggestValues) {
@@ -570,7 +647,7 @@ export function renderChipCell(request: ChipCellRequest): HTMLElement {
 			items.push(value);
 			inputEl.value = '';
 			redraw();
-			inputEl.focus();
+			refocus();
 			void save();
 		});
 	}
@@ -587,7 +664,7 @@ export function renderChipCell(request: ChipCellRequest): HTMLElement {
 			items.push(pending);
 			inputEl.value = '';
 			redraw();
-			inputEl.focus();
+			refocus();
 			void save();
 		} else if (evt.key === 'Escape') {
 			evt.preventDefault();
@@ -597,7 +674,7 @@ export function renderChipCell(request: ChipCellRequest): HTMLElement {
 			evt.preventDefault();
 			items.pop();
 			redraw();
-			inputEl.focus();
+			refocus();
 			void save();
 		}
 	});
@@ -618,7 +695,26 @@ export function renderChipCell(request: ChipCellRequest): HTMLElement {
 		 * 늘 그렇다 — 포커스는 하나뿐이다). 그때 재그리기 금지를 풀면 고치는 도중 갱신이 와서 칸이 새로
 		 * 그려지고 치던 값이 사라진다. 금지는 알약 편집이 끝날 때(`editPill` 의 `finish`) 푼다.
 		 */
-		if (!redrawing && !editingPill) request.onFocusChange(false);
+		if (redrawing || editingPill) return;
+
+		request.onFocusChange(false);
+	});
+	/*
+	 * 칸을 떠나면 쉬는 모습으로 — 새로 그린 칸처럼 알약 첫머리부터 보인다. 치느라 민 자리가 남으면 그 줄만 밀려 보인다(1.2 2차 확인).
+	 * **칸 단위로 본다**(`focusout` 은 칸 안 어디서 나든 올라온다) — 포커스가 칸 밖으로 갈 때만 되돌린다.
+	 *   - 같은 칸 안으로 옮겨 가는 것은 떠난 것이 아니다(교차 검토 지적 1). 알약 x 를 누르면 mousedown 기본 동작이 포커스를 알약
+	 *     (tabindex 0)으로 옮긴다 — 그때 되돌리면 x 가 누름과 뗌 사이에 커서 밑에서 빠져 click 이 칸 상자로 갔다(크로미움 149 실측)
+	 *   - 알약에서 칸 밖으로 나가는 것도 떠난 것이다(재검토 지적 2 — Shift+Tab 으로 알약에 간 뒤, x 를 누른 채 끌어 뺀 뒤 칸 밖을 누르면
+	 *     밀린 채 남았다). 입력칸 blur 만 들으면 이 길을 못 본다
+	 * **칸이 스스로 다시 그리는 중의 것도 되돌린다**(재검토 2 R3-4). 다시 그리기가 포커스 든 요소를 떼면 크로미움은 떼기 전에 focusout 을
+	 * 낸다. 전에는 그것을 건너뛰었는데, 알약 고치기(더블클릭 → Enter) 끝의 다시 그리기는 포커스를 돌려주지 않아 칸이 밀린 채 남았다.
+	 * 포커스를 돌려주는 길(Enter·고르기·Backspace)은 바로 뒤 `refocus` 가 자리를 처음부터 다시 세우고, x 로 지우기는 지운 뒤 0 을 넣어
+	 * 되돌려도 결과가 같다. 칸 편집 중 **뷰가** 다시 그릴 때의 자리·포커스는 이 칸을 건드리지 않는 표의 편집 막기(`onFocusChange`)가 지킨다.
+	 */
+	containerEl.addEventListener('focusout', (evt) => {
+		if (isWithin(containerEl, evt.relatedTarget)) return;
+
+		containerEl.scrollLeft = 0;
 	});
 	inputEl.addEventListener('focus', () => {
 		inputFocused = true;
@@ -738,6 +834,9 @@ export function renderChipCell(request: ChipCellRequest): HTMLElement {
  */
 const CHIP_DRAG_THRESHOLD = 3;
 
+/** 알약 칸 입력의 첫 글자 자리 — 캐럿(1px)과 그 옆 한 픽셀. 이만큼 보이면 "여기에 친다" 가 읽힌다(`refocus`). */
+const CARET_ROOM = 2;
+
 /** 알약을 눌렀지만 아직 끌기가 시작되지 않은 상태. */
 interface ChipPress {
 	/** 누를 때의 이벤트 — 끌기 시작에 그대로 넘긴다(`button` 이 0 인 것은 이것뿐이다). */
@@ -785,6 +884,11 @@ function closestPill(target: EventTarget | null): unknown {
 	const candidate = target as { closest?(selector: string): unknown } | null;
 
 	return candidate && typeof candidate.closest === 'function' ? candidate.closest('.multi-select-pill') : null;
+}
+
+/** 그 대상(포커스가 옮겨 갈 곳 등)이 상자 안인지. 없거나(창 밖·문서 밖으로) 노드가 아니면 거짓이다. 능력으로 본다(팝아웃 realm). */
+function isWithin(containerEl: HTMLElement, target: EventTarget | null): boolean {
+	return !!target && typeof containerEl.contains === 'function' && containerEl.contains(target as Node);
 }
 
 /** 지우기 버튼(또는 그 안 아이콘) 위인지. 팝아웃 창은 realm 이 달라 `instanceof` 가 거짓이라 능력으로 판별한다. */
@@ -947,15 +1051,37 @@ function splitList(raw: string): string[] {
 		.filter((item) => item !== '');
 }
 
-/** 체크박스 값은 입력칸 없이 그 자리에서 뒤집는다 — 네이티브도 체크박스는 바로 눌러 바꾼다. */
+/**
+ * 체크박스 값은 입력칸 없이 그 자리에서 뒤집는다 — 네이티브도 체크박스는 바로 눌러 바꾼다.
+ *
+ * **체크박스가 아닌 값은 덮지 않는다**(1.2 — 칸반 `Before title` 결함). 뒤집기는 참·거짓 하나를 쓰는 일이라,
+ * 그 자리에 글이나 숫자가 있으면 `status: 진행중` 이 `status: true` 가 되어 되돌릴 수 없다. 화면이 글리프를
+ * 잘못 세워도(등록 타입은 체크박스인데 이 노트에는 글이 적힌 경우 등) 쓰는 순간 원문을 보고 막는다.
+ */
 export function toggleCheckbox(
 	app: App,
 	file: TFile,
 	property: BasesPropertyId,
 	current: boolean
 ): Promise<void> {
-	return writeValue(app, file, property, !current);
+	return writeValue(app, file, property, !current, isCheckboxRaw);
 }
+
+/**
+ * 체크박스로 뒤집어도 되는 원문 — 키가 없거나 비었거나, 참·거짓이거나, 그 글자(`"true"`·`"false"`)뿐이다.
+ * **포함 목록**이다. 빼는 목록("글자만 아니면")으로 두면 숫자·목록·객체가 조용히 덮이는 쪽에 남는다.
+ */
+export function isCheckboxRaw(value: unknown): boolean {
+	if (value === undefined || value === null || typeof value === 'boolean') return true;
+	if (typeof value !== 'string') return false;
+
+	const text = value.trim().toLowerCase();
+
+	return text === '' || text === 'true' || text === 'false';
+}
+
+/** 쓰기 직전 원문이 덮을 수 없는 값이라 멈췄다 — 콜백 안에서 던져 파일을 다시 쓰지 않게 한다. */
+class KeptValue extends Error {}
 
 function inputType(kind: EditableKind): string {
 	if (kind === 'number') return 'number';
@@ -1008,12 +1134,17 @@ function writeProperty(request: CellEditRequest, value: unknown): Promise<void> 
  *
  * 타임라인의 끝단 드래그도 이 경로로 쓴다 — 셀 편집과 **같은 API·같은 타이밍**(놓을 때 한 번)이라
  * 쓰기가 두 갈래로 갈리지 않는다(타임라인 C3).
+ *
+ * `canReplace` 를 주면 **쓰기 직전 원문**을 그것으로 본다. 거절하면 콜백 안에서 던져 멈춘다 — 코어는 콜백이
+ * 아무것도 안 바꿔도 프론트매터를 다시 직렬화해 쓰므로(1.15.1 app.js 오프셋 1597178 `O4`) 그냥 돌아오면
+ * 파일이 건드려진다. 화면에 그린 값이 아니라 원문을 보는 이유는, 그사이 다른 곳에서 값이 바뀌었을 수 있어서다.
  */
 export async function writeValue(
 	app: App,
 	file: TFile,
 	property: BasesPropertyId,
-	value: unknown
+	value: unknown,
+	canReplace?: (existing: unknown) => boolean
 ): Promise<void> {
 	const name = parsePropertyId(property).name;
 
@@ -1022,15 +1153,20 @@ export async function writeValue(
 			// 대소문자만 다른 키가 이미 있으면 그 키를 그대로 쓴다 — 네이티브도 같은 자리를 찾아 쓴다.
 			const key = findExistingKey(frontmatter, name) ?? name;
 
+			if (canReplace && !canReplace(frontmatter[key])) throw new KeptValue();
+
 			if (value === null) delete frontmatter[key];
 			else frontmatter[key] = value;
 		});
 	} catch (error) {
+		// 일부러 멈춘 것은 오류가 아니다 — 콘솔에는 오류만 남긴다(개발 원칙 성6).
+		if (error instanceof KeptValue) return;
+
 		console.error('Bases Plus: writing the property failed.', error);
 	}
 }
 
-function findExistingKey(frontmatter: Record<string, unknown>, name: string): string | null {
+export function findExistingKey(frontmatter: Record<string, unknown>, name: string): string | null {
 	const lowered = name.toLowerCase();
 
 	for (const key of Object.keys(frontmatter)) {

@@ -11,7 +11,10 @@
  *   2. `.bases-view` 드롭 처리 — 코어 Bases 컨트롤러가 뷰 컨테이너 전체를 드롭 대상으로 건다(오프셋 2227683).
  *      dragenter·dragover·drop 에서 `defaultPrevented` 가 아니면 가로채 뷰 전체를 `is-being-dragged-over` 로 칠하고,
  *      window 캡처 dragover 가 "아무도 다시 칠하지 않으면 지운다"를 예약한다(오프셋 1570724 handleDrop)
- * 옵시디언이 올라가면 이 두 계약을 설치본에서 다시 대조한다(README).
+ *   3. 키맵 — window 캡처 keydown 을 **진짜 입력인지(isTrusted) 보지 않고** 지금 스코프의 handleKey 에 넘기고,
+ *      false 가 오면 기본 동작과 전파를 막는다(1.15.1 오프셋 1129724 · 1130669 onKeyEvent). 모달은 열 때 스코프를
+ *      올리고 닫을 때 내린다(오프셋 1197936 — 스텁 Modal 이 `app.keymap` 으로 부른다)
+ * 옵시디언이 올라가면 이 계약들을 설치본에서 다시 대조한다(README).
  */
 (function () {
 	const stub = window.__modules.obsidian;
@@ -79,6 +82,29 @@
 		{ capture: true }
 	);
 	window.addEventListener('dragend', () => host.classList.remove('is-being-dragged-over'));
+
+	// 3. 키맵 — 스코프 더미와 window 캡처 keydown. 받은 키의 isTrusted 를 남긴다(가짜 Esc 와 진짜 Esc 를 가른다).
+	const scopes = [];
+	const keymap = (window.__keymap = {
+		seen: [],
+		pushScope(scope) { if (scopes[scopes.length - 1] !== scope) scopes.push(scope); },
+		popScope(scope) { const at = scopes.lastIndexOf(scope); if (at !== -1) scopes.splice(at, 1); },
+	});
+	const MODIFIER_KEYS = ['Control', 'Alt', 'Shift', 'OS', 'Meta'];
+	window.addEventListener(
+		'keydown',
+		(evt) => {
+			keymap.seen.push({ key: evt.key, trusted: evt.isTrusted });
+			const scope = scopes[scopes.length - 1];
+			if (!scope || MODIFIER_KEYS.includes(evt.key)) return;
+			const info = { modifiers: stub.Scope.getModifiers(evt), key: evt.key, vkey: evt.key };
+			if (scope.handleKey(evt, info) === false) {
+				evt.preventDefault();
+				evt.stopPropagation();
+			}
+		},
+		true
+	);
 
 	// ── 값 — 실물 Value 처럼 static type 과 renderTo(el, ctx) ───────────────────────────
 	class StringValue {
@@ -153,6 +179,7 @@
 		const offref = (ref) => { if (ref && handlers[ref.name]) handlers[ref.name] = handlers[ref.name].filter((cb) => cb !== ref.cb); };
 		return {
 			renderContext: {},
+			keymap,
 			metadataTypeManager: { getPropertyInfo: (key) => ({ name: key, widget: 'text', occurrences: 0 }) },
 			metadataCache: { getFileCache: () => null, getFirstLinkpathDest: () => null, on, offref, resolvedLinks: {} },
 			vault: {

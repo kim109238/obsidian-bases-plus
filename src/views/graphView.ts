@@ -36,6 +36,7 @@ import {
 } from './graphScale';
 import type { Axis, AxisKind, PlotPoint, ValueRange, ValueRangeMode } from './graphScale';
 import { t, translateChoices } from '../shared/i18n';
+import { OPTION_GROUPS, optionGroup } from '../shared/viewConfig';
 
 /** `.base` 파일의 `views[].type` 에 그대로 기록된다. 바꾸면 기존 `.base` 가 뷰를 못 찾는다. */
 export const PLUS_GRAPH_VIEW_TYPE = 'bases-plus-graph';
@@ -1001,56 +1002,14 @@ function numberOf(el: HTMLElement | null, key: string): number {
 }
 
 /**
- * 뷰 옵션 — 순서는 디자인 F 그대로다. x·y 가 맨 위인 이유는 이걸 정하지 않으면 화면이 비어 있기 때문이다.
+ * 뷰 옵션 — 칸은 디자인 F 그대로이고, 1.2 3차로 **묶음**에 나눠 담았다(키·종류·기본값은 그대로).
+ * 묶음 이름과 차례는 다섯 뷰 공용이다(`OPTION_GROUPS`). 코어는 묶음을 접은 채 세우므로 묶지 않는 칸은 둘뿐이다.
+ * - `X property` — 이걸 정하지 않으면 화면이 비어 있다. 빈 화면 안내("X 속성과 Y 속성을 정하세요")가 가리키는 칸이다
+ * - `Open points with` — 점을 누를 때마다 걸리는 칸이라 가장 자주 바뀐다(다른 네 뷰의 열기 방식과 같은 키·같은 자리)
  */
 export function graphViewOptions(): BasesAllOptions[] {
 	return [
 		{ type: 'property', key: X_PROPERTY_KEY, displayName: t('X property') },
-		/*
-		 * **y 속성 목록이 여기 없다.** 그릴 시리즈는 툴바 Properties 메뉴가 정한다(위 `seriesProperties`) —
-		 * 손으로 속성 id 를 적던 옵션은 그 목록으로 대체됐다(마스터 요청 0812).
-		 */
-		{
-			type: 'text',
-			key: X_WINDOW_KEY,
-			// 비우면 전체다 — 창은 값을 넣어야 생긴다(날짜 축은 일, 숫자 축은 값 폭).
-			displayName: t('X window'),
-			placeholder: t('All'),
-		},
-		{
-			type: 'multitext',
-			key: UNITS_KEY,
-			// 한 줄에 하나씩, **그리는 시리즈와 같은 순서**다. 범례가 그 순서를 그대로 보여 준다.
-			displayName: t('Units'),
-		},
-		/*
-		 * y 범위(1.1 그래프-1) — 드롭다운 하나 + 칸 둘이다. 칸 셋(min·max·0포함 토글)보다 읽기 쉽고,
-		 * **비우면 지금 동작 그대로**라 쓰던 base 가 안 바뀐다.
-		 */
-		{
-			type: 'dropdown',
-			key: Y_RANGE_KEY,
-			displayName: t('Y range'),
-			default: 'zero',
-			options: translateChoices(Y_RANGE_CHOICES),
-		},
-		// 한쪽만 적어도 된다 — 적은 쪽만 고정되고 나머지 끝은 데이터가 정한다.
-		{ type: 'text', key: Y_MIN_KEY, displayName: t('Y min'), placeholder: t('Auto') },
-		{ type: 'text', key: Y_MAX_KEY, displayName: t('Y max'), placeholder: t('Auto') },
-		/*
-		 * 높이(px) — 마스터 의견 "세로를 얼마의 크기로 잡을지도 결정이 되어야 할 거 같다".
-		 * 비우면 지금 CSS 가 정한다(임베드에서는 그 상자 높이, 탭에서는 남은 자리).
-		 */
-		{ type: 'text', key: PLOT_HEIGHT_KEY, displayName: t('Plot height'), placeholder: t('Auto') },
-		{ type: 'dropdown', key: SHOW_DOTS_KEY, displayName: t('Show dots'), default: 'auto', options: translateChoices(SHOW_DOTS_CHOICES) },
-		{
-			type: 'dropdown',
-			key: MISSING_VALUES_KEY,
-			// 이름이 **무엇에 대한 설정인지**를 말하고 값이 그 처리를 말한다(F1).
-			displayName: t('Missing values'),
-			default: 'break',
-			options: translateChoices(MISSING_VALUES_CHOICES),
-		},
 		{
 			type: 'dropdown',
 			key: OPEN_MODE_KEY,
@@ -1058,7 +1017,57 @@ export function graphViewOptions(): BasesAllOptions[] {
 			default: DEFAULT_OPEN_MODE,
 			options: openModeChoices(),
 		},
-	] as BasesAllOptions[];
+		/*
+		 * **y 속성 목록이 여기 없다.** 그릴 시리즈는 툴바 Properties 메뉴가 정한다(위 `seriesProperties`) —
+		 * 손으로 속성 id 를 적던 옵션은 그 목록으로 대체됐다(마스터 요청 0812).
+		 */
+		optionGroup(OPTION_GROUPS.display, [
+			{
+				type: 'text',
+				key: X_WINDOW_KEY,
+				// 비우면 전체다 — 창은 값을 넣어야 생긴다(날짜 축은 일, 숫자 축은 값 폭). 달력 `View` 처럼 보이는 구간을 정한다.
+				displayName: t('X window'),
+				placeholder: t('All'),
+			},
+			/*
+			 * 높이(px) — 마스터 의견 "세로를 얼마의 크기로 잡을지도 결정이 되어야 할 거 같다".
+			 * 비우면 CSS 가 정한다 — 노트 임베드에서는 기본 500px(1.2 요구 39), 탭에서는 남은 자리.
+			 */
+			{ type: 'text', key: PLOT_HEIGHT_KEY, displayName: t('Plot height'), placeholder: t('Auto') },
+			{ type: 'dropdown', key: SHOW_DOTS_KEY, displayName: t('Show dots'), default: 'auto', options: translateChoices(SHOW_DOTS_CHOICES) },
+			{
+				type: 'dropdown',
+				key: MISSING_VALUES_KEY,
+				// 이름이 **무엇에 대한 설정인지**를 말하고 값이 그 처리를 말한다(F1).
+				displayName: t('Missing values'),
+				default: 'break',
+				options: translateChoices(MISSING_VALUES_CHOICES),
+			},
+		]),
+		// 세로축 — 그리는 값(y)에 걸리는 칸이 모인다. 축은 하나이고 단위는 범례에 선다(확정 2).
+		optionGroup(OPTION_GROUPS.yAxis, [
+			{
+				type: 'multitext',
+				key: UNITS_KEY,
+				// 한 줄에 하나씩, **그리는 시리즈와 같은 순서**다. 범례가 그 순서를 그대로 보여 준다.
+				displayName: t('Units'),
+			},
+			/*
+			 * y 범위(1.1 그래프-1) — 드롭다운 하나 + 칸 둘이다. 칸 셋(min·max·0포함 토글)보다 읽기 쉽고,
+			 * **비우면 지금 동작 그대로**라 쓰던 base 가 안 바뀐다.
+			 */
+			{
+				type: 'dropdown',
+				key: Y_RANGE_KEY,
+				displayName: t('Y range'),
+				default: 'zero',
+				options: translateChoices(Y_RANGE_CHOICES),
+			},
+			// 한쪽만 적어도 된다 — 적은 쪽만 고정되고 나머지 끝은 데이터가 정한다.
+			{ type: 'text', key: Y_MIN_KEY, displayName: t('Y min'), placeholder: t('Auto') },
+			{ type: 'text', key: Y_MAX_KEY, displayName: t('Y max'), placeholder: t('Auto') },
+		]),
+	];
 }
 
 export function createPlusGraphRegistration(): BasesViewRegistration {

@@ -68,6 +68,11 @@ export interface CalendarItem {
 	label: string;
 	/** 태스크만. 파일이면 null 이다. */
 	status: TaskStatus | null;
+	/**
+	 * 끝난 항목인가(1.2 요구 27). 끝난 것은 칸 안에서 **할 일 아래**로 내려간다. 태스크는 상태(완료·취소)가,
+	 * 파일은 `Before title` 체크박스 값이 정한다(마스터 답 13번 ⓐ) — 판정은 뷰가 하고 여기서는 차례만 쓴다.
+	 */
+	done: boolean;
 	/** 쿼리 순서 — 이름이 같을 때 순서가 갱신마다 흔들리지 않게 하는 마지막 기준. */
 	index: number;
 }
@@ -167,6 +172,11 @@ export function buildPeriod(
  * 한 주를 채운다. **여러 날 막대가 먼저 줄을 잡고**(시작이 이른 것부터, 같으면 긴 것부터)
  * 남은 줄에 하루짜리와 태스크가 이름순으로 들어간다(C3).
  *
+ * **할 일이 위, 끝난 것이 아래다**(1.2 요구 27). 할 일 묶음을 위 차례대로 먼저 다 놓고, 끝난 묶음을 같은 차례로
+ * 그 아래에 놓는다. 끝난 것은 자기가 걸친 칸들에서 **할 일이 쓴 가장 아래 줄보다 아래**에서만 자리를 찾는다 —
+ * 그래야 여러 날 막대가 남긴 빈 줄에 끝난 것이 끼어 올라가 할 일 위에 서는 일이 없다. 여러 날 항목은
+ * 어느 묶음이든 그 주 안에서 한 줄을 통째로 잡으므로 차례를 바꿔도 칸마다 끊기지 않는다.
+ *
  * 돌려주는 것은 칸별 스택이 아니라 **주 전체의 자리 목록**이다. 칸마다 쌓으면 같은 줄의 높이가 칸마다
  * 따로 정해져 막대가 어긋난다 — 마스터 1차 16·22번이 지적한 그 증상이다. 줄이 곧 그리드의 행이 되면
  * 높이가 구조적으로 하나가 된다.
@@ -184,8 +194,12 @@ export function layoutWeek(days: CalendarDay[], items: CalendarItem[], limit: nu
 	const lanes: boolean[][] = days.map(() => []);
 	const placements: CalendarPlacement[] = [];
 
+	/** 끝난 묶음이 자리를 찾기 시작하는 줄(칸별). 할 일 묶음을 놓는 동안은 0 이다. */
+	const floor = days.map(() => 0);
+
 	const place = (item: CalendarItem, from: number, to: number): void => {
 		let lane = 0;
+		for (let col = from; col <= to; col++) lane = Math.max(lane, floor[col]);
 		while (occupied(lanes, from, to, lane)) lane++;
 
 		for (let col = from; col <= to; col++) lanes[col][lane] = true;
@@ -199,17 +213,24 @@ export function layoutWeek(days: CalendarDay[], items: CalendarItem[], limit: nu
 		});
 	};
 
-	for (const item of within.filter(isMultiDay).sort(compareSpans)) {
-		place(item, Math.max(0, dayDiff(first, item.start)), Math.min(days.length - 1, dayDiff(first, item.end)));
-	}
+	const placeGroup = (group: CalendarItem[]): void => {
+		for (const item of group.filter(isMultiDay).sort(compareSpans)) {
+			place(item, Math.max(0, dayDiff(first, item.start)), Math.min(days.length - 1, dayDiff(first, item.end)));
+		}
 
-	// 하루짜리는 **파일이 먼저, 태스크가 나중**이다(마스터 결정 2026-08-28 · 확정 4 개정).
-	for (const item of within.filter((item) => !isMultiDay(item)).sort(compareSingles)) {
-		const col = dayDiff(first, item.start);
-		if (col < 0 || col >= days.length) continue;
+		// 하루짜리는 **파일이 먼저, 태스크가 나중**이다(마스터 결정 2026-08-28 · 확정 4 개정).
+		for (const item of group.filter((item) => !isMultiDay(item)).sort(compareSingles)) {
+			const col = dayDiff(first, item.start);
+			if (col < 0 || col >= days.length) continue;
 
-		place(item, col, col);
-	}
+			place(item, col, col);
+		}
+	};
+
+	placeGroup(within.filter((item) => !item.done));
+	// 할 일이 쓴 가장 아래 줄 다음부터가 끝난 것의 자리다 — 칸마다 따로 센다(할 일이 없는 칸은 맨 위부터).
+	for (let col = 0; col < days.length; col++) floor[col] = lanes[col].length;
+	placeGroup(within.filter((item) => item.done));
 
 	placements.sort((a, b) => a.lane - b.lane || a.from - b.from);
 

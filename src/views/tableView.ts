@@ -1,6 +1,7 @@
-import { BasesView, Menu, Notice, setIcon } from 'obsidian';
+import { BasesView, Menu, Notice, parsePropertyId, setIcon } from 'obsidian';
 import type {
 	BasesAllOptions,
+	BasesOptions,
 	BasesEntry,
 	BasesPropertyId,
 	BasesSortConfig,
@@ -12,6 +13,7 @@ import type {
 	TFile,
 } from 'obsidian';
 import { renderValue, valueTypeOf } from '../shared/renderValue';
+import { placeAfter } from '../shared/placeChild';
 import {
 	DEFAULT_OPEN_MODE,
 	addOpenItem,
@@ -50,6 +52,7 @@ import {
 	ROW_LIMIT_CHOICES,
 	ROW_LIMIT_KEY,
 	buildRowPlan,
+	groupIdOf,
 	groupMemberLists,
 	readStringList,
 	resolvePageSize,
@@ -63,6 +66,7 @@ import { OrderDrag } from './orderDrag';
 import type { OrderSlot } from './orderDrag';
 import type { ChipOrderSession } from './cellEditor';
 import { collectValues, openValueOrderModal, readValueOrder, saveValueOrder } from './valueOrder';
+import { VaultValueIndex, mergeValueCandidates } from './vaultValues';
 // 그룹에 넣는 방법 판정·쓰기는 그룹 `+` 와 같은 것을 쓴다 — 뷰마다 베끼지 않는다(공통-1·공통-4).
 import {
 	NewItemFolderMove,
@@ -76,6 +80,7 @@ import {
 	seedGroupValue,
 } from '../shared/groupSeed';
 import { appLanguage, t, translateChoices } from '../shared/i18n';
+import { OPTION_GROUPS, optionGroup } from '../shared/viewConfig';
 
 /** `.base` 파일의 `views[].type` 에 그대로 기록되는 값. 바꾸면 기존 `.base` 가 뷰를 못 찾는다. */
 export const PLUS_TABLE_VIEW_TYPE = 'bases-plus-table';
@@ -212,6 +217,13 @@ export class PlusTableView extends BasesView {
 	/** 드래그 중에만 보이는 드롭 자리. 행·그룹·값 목록이 같은 표시자를 쓴다. */
 	private readonly dropIndicatorEl: HTMLElement;
 	protected readonly footerEl: HTMLElement;
+	/**
+	 * 머리줄 맨 왼쪽의 그룹 모두 접기·펼치기(1.2 요구 1 · 3차에 바닥줄에서 옮김). 그룹이 있을 때만 선다.
+	 * 타임라인은 이 단추를 왼쪽 판 머리(코너)로 옮겨 단다 — 그래서 하위 클래스가 볼 수 있다.
+	 */
+	protected readonly collapseAllEl: HTMLElement;
+	/** 그 단추가 지금 무엇을 하는가 — 바뀔 때만 아이콘을 다시 그린다. null 은 단추가 없다. */
+	private collapseAllState: 'collapse' | 'expand' | null = null;
 	private readonly footerPager: PagerHandle;
 	protected readonly errorEl: HTMLElement;
 	private readonly headerCells: PlusHeaderCell[] = [];
@@ -220,6 +232,10 @@ export class PlusTableView extends BasesView {
 	private readonly groupFooters: PlusGroupFooter[] = [];
 	/** 편집 중인 셀 — 갱신이 와도 이 셀만은 다시 그리지 않는다(타이핑 중에 입력칸이 사라지지 않게). */
 	private editing: PlusCell | null = null;
+	/** 이번 갱신에 행 상자에 마지막으로 세운 요소 — 다음 것은 그 바로 뒤에 선다(`placeRowEl`). */
+	private placedLast: HTMLElement | null = null;
+	/** 그중 마지막 **행** — 그룹의 끝이다. 행 상자에는 행 아닌 것(헤딩·푸터·하위 클래스가 세운 것)도 선다. */
+	private placedLastRow: HTMLElement | null = null;
 	/** 지금 그리는 중인가 — 그리는 도중에 끝난 편집이 다시 그리기를 부르지 않게 막는다(재진입 방지). */
 	private rendering = false;
 	/** 사용자가 정한 열 폭. `.base` 의 `columnSize` 와 같은 내용이며 네이티브 표와 같은 키다. */
@@ -268,6 +284,18 @@ export class PlusTableView extends BasesView {
 		() => this.rootEl.ownerDocument?.defaultView
 	);
 	private footerMounted = false;
+	/**
+	 * 마지막으로 잰 내용 맞춤 폭(열 속성 → px). 숨은 칸에서 그릴 때 다시 재지 않고 이 값을 쓴다 — 새로 붙은 행도 머리와 같은 폭을 받는다.
+	 * 저장하지 않는다(화면에만 쓰는 값이다).
+	 */
+	private readonly lastAutoWidths = new Map<BasesPropertyId, number>();
+	/** 숨은 칸에서 그려 재기를 미뤘다 — 다시 보이면(`watchShow`) 잰다. */
+	private remeasureOnShow = false;
+	/**
+	 * 볼트 전체 노트가 쓴 값(1.2 요구 8) — 알약 칸의 후보를 처음 열 때 만든다. 후보를 안 여는 뷰는 볼트를 훑지도,
+	 * 메타데이터 캐시 이벤트를 받지도 않는다.
+	 */
+	private vaultValues: VaultValueIndex | null = null;
 
 	constructor(
 		controller: QueryController,
@@ -293,6 +321,19 @@ export class PlusTableView extends BasesView {
 		this.headCellsEl = this.headEl;
 		this.rowsEl = this.tableEl.createDiv({ cls: 'bases-plus-rows' });
 		this.dropIndicatorEl = this.rowsEl.createDiv({ cls: 'bases-plus-drop-indicator' });
+		/*
+		 * 그룹 모두 접기·펼치기(1.2 요구 1 · 팀 결정 2) — **머리줄 맨 왼쪽**, 그룹 헤딩의 접기 화살표들 바로 위다(1.2 3차 마스터 요청
+		 * "버튼 위치만 위쪽에"). 머리줄은 붙박이(sticky)라 아무리 내려가도 손 닿는 자리에 있고, 화살표 열의 머리에 서서 "이 화살표
+		 * 전부" 로 읽힌다. 글리프가 화살표와 같은 8px 축에 서고, 첫 열 머리 글자는 단추만큼 비켜 선다(`has-collapse-all`).
+		 * 모양은 페이저 버튼 그대로다(아이콘 하나짜리 도구). 아이콘·이름은 코어 파일 탐색기의 그 단추다(1.15.0 app.js 오프셋 1362126
+		 * `setIsAllCollapsed`). 열 칸이 아니라 머리줄의 자식이라 열 끌기·폭 조절·열 메뉴에 걸리지 않는다.
+		 */
+		this.collapseAllEl = this.headEl.createEl('button', {
+			cls: 'bases-plus-pager-button bases-plus-head-collapse',
+			attr: { type: 'button' },
+		});
+		this.collapseAllEl.hide();
+		this.registerDomEvent(this.collapseAllEl, 'click', () => this.toggleAllGroups());
 		this.footerEl = this.rootEl.createDiv({ cls: 'bases-plus-footer' });
 		this.footerPager = createPager(
 			this.footerEl,
@@ -332,7 +373,9 @@ export class PlusTableView extends BasesView {
 		 */
 		this.headerIndicatorEl = this.headCellsEl.createDiv({ cls: 'bases-plus-column-drop' });
 
-		const view = this;
+		// getter 안의 `this` 는 넘기는 객체라 뷰의 것은 화살표 함수로 읽는다(그 안의 `this` 는 뷰다).
+		const chipContainerEl = (): HTMLElement => this.chipOrder?.containerEl ?? this.rowsEl;
+		const chipIndicatorEl = (): HTMLElement => this.chipOrder?.indicatorEl ?? this.dropIndicatorEl;
 		this.columnDrag = new OrderDrag({
 			containerEl: this.headCellsEl,
 			indicatorEl: this.headerIndicatorEl,
@@ -344,16 +387,16 @@ export class PlusTableView extends BasesView {
 		this.chipDrag = new OrderDrag({
 			// 좌표 기준·표시자는 지금 끌고 있는 알약 칸의 것이다 — 셀마다 다르므로 그때그때 읽는다.
 			get containerEl() {
-				return view.chipOrder?.containerEl ?? view.rowsEl;
+				return chipContainerEl();
 			},
 			get indicatorEl() {
-				return view.chipOrder?.indicatorEl ?? view.dropIndicatorEl;
+				return chipIndicatorEl();
 			},
 			captureEl: this.rootEl,
 			axis: 'x',
 			// 슬롯 id 는 **자리 번호**다 — 목록에는 같은 값이 둘 이상 들어갈 수 있어 값으로 잡으면 뭉친다.
-			slots: () => (view.chipOrder?.pillEls ?? []).map((el, index) => ({ el, id: String(index) })),
-			commit: (order) => view.chipOrder?.commit(order.map((at) => Number(at))),
+			slots: () => (this.chipOrder?.pillEls ?? []).map((el, index) => ({ el, id: String(index) })),
+			commit: (order) => this.chipOrder?.commit(order.map((at) => Number(at))),
 		});
 
 		/*
@@ -375,6 +418,8 @@ export class PlusTableView extends BasesView {
 		this.registerDomEvent(this.rootEl, 'dragover', (evt) => this.onNameDragOver(evt));
 		this.registerDomEvent(this.rootEl, 'dragleave', (evt) => this.onNameDragLeave(evt));
 		this.registerDomEvent(this.rootEl, 'drop', (evt) => this.onNameDrop(evt));
+
+		this.watchShow();
 
 		// 여기서 `this.config` 를 읽으면 안 된다 — 컨트롤러는 팩토리가 **끝난 뒤에** `view.config` 를 붙인다
 		// (1.13.4 app.js 오프셋 2500709: `this.view = a(this, ...)` 다음 줄이 `this.view.config = r`).
@@ -846,6 +891,14 @@ export class PlusTableView extends BasesView {
 		}
 	}
 
+	/**
+	 * 지금 그리는 중인가 — 하위 클래스가 "이번 갱신에 세운 것" 과 "지난 갱신을 마친 상태" 중 무엇을 볼지 가른다.
+	 * 폭 다시 재기는 그리기 안(내용 맞춤)과 밖(열 경계 누르고 떼기·폭 저장) 양쪽에서 불린다.
+	 */
+	protected isRendering(): boolean {
+		return this.rendering;
+	}
+
 	private renderOnce(): void {
 		const properties = this.getColumns();
 
@@ -864,6 +917,8 @@ export class PlusTableView extends BasesView {
 		this.rootEl.toggleClass('is-group-ordering', plan.groupOrdering);
 		this.syncNotice(plan.notice);
 		this.syncHeader(properties);
+		// 단추가 서면 첫 열 머리 글자가 비켜 선다 — 열 폭을 재기 전에 정해야 그 여백까지 내용 폭에 든다.
+		this.syncCollapseAll();
 		this.syncGroups(plan, properties);
 		/*
 		 * 끄는 도중에 다시 그렸으면 슬롯을 다시 잡는다 — 요소 풀은 자리 기준이라 방금 그린 뒤에는
@@ -1036,9 +1091,9 @@ export class PlusTableView extends BasesView {
 	}
 
 	/**
-	 * 그룹 헤딩·행·그룹 푸터를 계획 순서대로 붙인다. 요소는 풀에서 재사용하고 남는 것은 감춘다 — 갱신마다
+	 * 그룹 헤딩·행·그룹 푸터를 계획 순서대로 세운다. 요소는 풀에서 재사용하고 남는 것은 감춘다 — 갱신마다
 	 * 컨테이너를 비우고 다시 만드는 구현은 공식 성능 요구(성1·성2 — 수천 항목 감당·DOM 재사용) 위반이다.
-	 * 이미 붙어 있는 요소를 다시 append 하면 그 자리로 옮겨진다 — 그래서 순서만 다시 잡으면 된다.
+	 * 세우기는 `placeRowEl` 이 한다 — 이미 제자리인 요소는 옮기지 않는다(1.2 요구 11).
 	 *
 	 * **접힌 그룹의 행도 DOM 에서 지우지 않고 감춘다** — 요소 풀 재사용 구조를 깨지 않기 위해서다(D2).
 	 */
@@ -1047,6 +1102,9 @@ export class PlusTableView extends BasesView {
 		let rowIndex = 0;
 		let headingIndex = 0;
 		let footerIndex = 0;
+
+		this.placedLast = null;
+		this.placedLastRow = null;
 
 		for (const group of plan.groups) {
 			// 이 그룹이 실제로 차지한 마지막 요소 — 그룹 드래그의 슬롯 아래 끝이다(액션 4).
@@ -1058,7 +1116,7 @@ export class PlusTableView extends BasesView {
 				heading.el.toggleClass('is-first-group', headingIndex === 0);
 				headingIndex++;
 				this.renderGroupHeading(heading, group);
-				this.rowsEl.appendChild(heading.el);
+				this.placeRowEl(heading.el);
 				// 접힌 그룹은 행이 감춰져 있어 헤딩 자신이 끝이다.
 				heading.endEl = heading.el;
 			}
@@ -1071,21 +1129,22 @@ export class PlusTableView extends BasesView {
 				if (group.collapsed) row.el.hide();
 				else row.el.show();
 				this.syncCells(row, entry, properties, propertyTypes);
-				this.rowsEl.appendChild(row.el);
+				this.placeRowEl(row.el);
 				this.afterRowAppended(row);
 				/*
-				 * 그룹의 끝은 **그 시점에 붙어 있는 마지막 행**이다. 하위 클래스가 이 행 뒤에 행을 더
-				 * 붙일 수 있어서다 — 타임라인이 연관 행을 그렇게 끼운다(`afterRowAppended`). 부모 행으로
+				 * 그룹의 끝은 **그 시점까지 세운 마지막 행**이다. 하위 클래스가 이 행 뒤에 행을 더
+				 * 세울 수 있어서다 — 타임라인이 연관 행을 그렇게 끼운다(`afterRowAppended`). 부모 행으로
 				 * 잡으면 그 아래 연관 행이 그룹 밖으로 남아, 거기 놓았을 때 그룹 이동이 안 되고
-				 * "마지막 그룹 뒤" 표시자도 연관 행 위에 선다.
+				 * "마지막 그룹 뒤" 표시자도 연관 행 위에 선다. **행만** 센다 — 행 뒤에 행 아닌 것이 서도 그것을
+				 * 집지 않는다. 상자의 마지막 자식으로 잡으면 안 된다 — 아직 안 세운 요소와 풀에 남은 요소가 뒤쪽에 산다.
 				 */
-				if (heading && !group.collapsed) heading.endEl = lastRowOf(this.rowsEl) ?? row.el;
+				if (heading && !group.collapsed) heading.endEl = this.placedLastRow ?? row.el;
 			}
 
 			if (group.truncated || group.pager) {
 				const footer = this.getGroupFooter(footerIndex++);
 				this.renderGroupFooter(footer, group);
-				this.rowsEl.appendChild(footer.el);
+				this.placeRowEl(footer.el);
 				if (heading && !group.collapsed) heading.endEl = footer.el;
 			}
 		}
@@ -1105,6 +1164,27 @@ export class PlusTableView extends BasesView {
 			this.groupFooters[i].groupId = null;
 			this.groupFooters[i].el.hide();
 		}
+	}
+
+	/**
+	 * 행 상자에 요소 하나를 계획 순서대로 세운다 — 앞서 세운 것 바로 뒤다. **이미 제자리면 옮기지 않는다.**
+	 *
+	 * 1.1 까지는 갱신마다 모든 요소를 `appendChild` 로 다시 붙여 순서를 잡았다. 붙어 있는 노드를 다시 붙이는 것은
+	 * 뽑았다 꽂는 것이라, 그 안에 포커스가 있으면 브라우저가 blur 를 낸다(크로미움 149 실측 — 그 blur 가
+	 * `syncGroups` 의 행 appendChild 에서 나는 것을 스택으로 확인했다). 그래서 칸에 치는 도중 그 노트가 다른 곳에서
+	 * 바뀌어 다시 그리면 편집기가 치던 값으로 확정되며 닫혔다(1.2 요구 11). 규칙은 달력과 같은 `placeAfter` 다.
+	 *
+	 * 포커스가 든 요소가 제자리가 아니면 **그 요소 대신 사이에 낀 것들을 뒤로 보낸다** — 아직 세우지 않은 요소이거나
+	 * 풀에 남은 요소라, 뒤에서 제자리를 찾거나 감춘 채 남는다. 세운 것들은 늘 표시자 바로 뒤부터 이어져 있어
+	 * 포커스가 든 요소는 언제나 그 뒤쪽에 있다.
+	 */
+	protected placeRowEl(el: HTMLElement): void {
+		const prev = this.placedLast ?? this.dropIndicatorEl;
+
+		if (prev.nextSibling !== el && holdsFocus(el)) moveBetweenToEnd(this.rowsEl, prev, el);
+		placeAfter(this.rowsEl, el, prev);
+		this.placedLast = el;
+		if (el.hasClass('bases-plus-row')) this.placedLastRow = el;
 	}
 
 	private getRow(index: number): PlusRow {
@@ -1206,7 +1286,7 @@ export class PlusTableView extends BasesView {
 		return (this.config as unknown as { groupBy?: { property?: unknown; direction?: unknown } })?.groupBy;
 	}
 
-	private syncCells(
+	protected syncCells(
 		row: PlusRow,
 		entry: BasesEntry,
 		properties: BasesPropertyId[],
@@ -1255,6 +1335,24 @@ export class PlusTableView extends BasesView {
 		}
 	}
 
+	/**
+	 * 알약 칸 입력의 후보(표-2 · 1.2 요구 8). 이벤트 구독은 이 뷰 수명에 묶인다 — 뷰가 닫히면 풀린다(관2).
+	 * 코어 표처럼 칸의 위젯마다 다르다(`vaultValues.ts` 머리 주석). 위젯 판정은 열 아이콘·정렬이 이미 쓰는 그 자리다.
+	 * - 태그 칸 — 볼트 태그**만**(본문 인라인 태그·상위 태그 포함). 이 base 노트도 볼트 노트라 이미 들어 있고,
+	 *   원문을 따로 섞으면 태그 규칙을 거치지 않은 값(`#bar`, `a.b`)이 끼어 코어에 없는 후보가 뜬다(재검토 R1)
+	 * - 목록 칸 — 이 base 안에서 그 속성이 쓴 값 + 볼트 노트들이 쓴 값. 둘 다 알약과 같은 **원문**에서 모은다 —
+	 *   값 객체로 모으면 `#` 붙은 글자가 후보가 되고 고르면 그대로 저장된다(발견 1)
+	 */
+	private suggestionsOf(property: BasesPropertyId): string[] {
+		if (!this.vaultValues) this.vaultValues = new VaultValueIndex(this.app, (ref) => this.registerEvent(ref));
+		if (registeredPropertyType(this.app, property) === 'tags') return this.vaultValues.tags();
+
+		return mergeValueCandidates(
+			collectValues(this.data?.data ?? [], property, [], (item) => readChipItems(this.app, item, property)),
+			this.vaultValues.values(parsePropertyId(property).name)
+		);
+	}
+
 	/** @returns 그린 값의 타입 이름. 셀이 비면 null 이라 정렬용 속성이 붙지 않는다. */
 	private renderCell(cell: PlusCell, entry: BasesEntry, property: BasesPropertyId): string | null {
 		// file.file 의 renderTo 가 네이티브 파일 링크(hover 미리보기·우클릭 메뉴 포함)를 공개 API 만으로 낸다.
@@ -1278,10 +1376,8 @@ export class PlusTableView extends BasesView {
 					// 입력칸에 포커스가 있는 동안에는 이 칸을 다시 그리지 않는다 — 치던 글자가 사라지지 않게.
 					onFocusChange: (focused) => this.setEditing(cell, focused, entry, property),
 					beginOrder: (evt, session) => this.beginChipOrder(evt, session),
-					// 후보는 이 base 안에서 그 속성이 쓴 값이다(표-2 · 공개 경로). 알약과 같은 **원문**에서 모은다 —
-					// 값 객체로 모으면 태그 후보에 `#` 이 붙고, 고르면 그 글자가 그대로 저장된다(발견 1).
-					suggestValues: () =>
-						collectValues(this.data?.data ?? [], property, [], (item) => readChipItems(this.app, item, property)),
+					// 후보는 `suggestionsOf` — 표-2 · 1.2 요구 8. 칸반·달력의 값 메뉴는 넓히지 않는다(팀 결정 10).
+					suggestValues: () => this.suggestionsOf(property),
 				});
 
 				return 'list';
@@ -1647,6 +1743,57 @@ export class PlusTableView extends BasesView {
 	}
 
 	/**
+	 * 머리줄 단추 — 하나라도 펴져 있으면 모두 접고, 전부 접혀 있으면 모두 편다(코어 파일 탐색기와 같은 판정).
+	 * "모두" 는 이 뷰의 그룹 전부다 — 다른 페이지에 있는 그룹도 함께 접힌다. 접힘은 그룹 하나를 접을 때와 같은
+	 * 자리(`.base` 의 `collapsedGroups`)에 쓴다(확정 4). 지금 없는 그룹의 접힘 기록은 건드리지 않는다.
+	 */
+	private toggleAllGroups(): void {
+		const ids = this.allGroupIds();
+		if (ids.length === 0) return;
+
+		const collapsed = readStringList(this.config, COLLAPSED_GROUPS_KEY);
+		const next = this.allCollapsed(ids, collapsed)
+			? collapsed.filter((id) => ids.indexOf(id) === -1)
+			: collapsed.concat(ids.filter((id) => collapsed.indexOf(id) === -1));
+
+		this.config.set(COLLAPSED_GROUPS_KEY, next.length > 0 ? next : null);
+		this.onDataUpdated();
+	}
+
+	/** 이 뷰의 그룹 id 전부(페이지에 가린 것 포함). 그룹 기준이 없으면 비어 단추가 서지 않는다. */
+	private allGroupIds(): string[] {
+		return Array.from(new Set(this.sourceGroups().map(groupIdOf)));
+	}
+
+	private allCollapsed(ids: string[], collapsed: string[]): boolean {
+		return ids.every((id) => collapsed.indexOf(id) !== -1);
+	}
+
+	private syncCollapseAll(): void {
+		const ids = this.allGroupIds();
+		const state = ids.length === 0
+			? null
+			: this.allCollapsed(ids, readStringList(this.config, COLLAPSED_GROUPS_KEY)) ? 'expand' : 'collapse';
+
+		/*
+		 * 단추는 첫 열 머리 칸의 앞자리에 겹쳐 선다 — 그 칸의 글자만 단추만큼 비켜 세운다(CSS 가 이 표식으로 여백만 준다).
+		 * 열 경계는 그대로라 본문 열과 어긋나지 않는다. 칸은 자리 기준 풀이라 [0] 이 늘 맨 왼쪽 열이다.
+		 */
+		this.headerCells.forEach((header, index) => header.el.toggleClass('has-collapse-all', index === 0 && state !== null));
+		if (state === this.collapseAllState) return;
+
+		this.collapseAllState = state;
+		if (state === null) {
+			this.collapseAllEl.hide();
+			return;
+		}
+
+		this.collapseAllEl.show();
+		setIcon(this.collapseAllEl, state === 'expand' ? 'lucide-chevrons-up-down' : 'lucide-chevrons-down-up');
+		this.collapseAllEl.setAttr('aria-label', state === 'expand' ? t('Expand all') : t('Collapse all'));
+	}
+
+	/**
 	 * 열 헤더 우클릭 — **목록 타입 열에만** 메뉴가 뜬다(F2). 다른 열에는 항목이 없어 메뉴 자체를 만들지 않는다.
 	 * 흐리게 남겨 두면 "왜 안 되지"를 묻게 만든다.
 	 */
@@ -1800,7 +1947,7 @@ export class PlusTableView extends BasesView {
 		this.markEditing(cell, entry, property, stop);
 	}
 
-	private createCell(row: PlusRow): PlusCell {
+	protected createCell(row: PlusRow): PlusCell {
 		const el = row.cellsEl.createDiv({ cls: 'bases-plus-cell' });
 		const valueEl = el.createDiv({ cls: 'bases-plus-value bases-rendered-value' });
 		const cell: PlusCell = {
@@ -1858,7 +2005,16 @@ export class PlusTableView extends BasesView {
 	 * 잰 폭은 화면에만 쓰고 `.base` 에는 쓰지 않는다 — 사용자가 정한 값과 섞이면 안 된다.
 	 */
 	private applyAutoWidths(properties: BasesPropertyId[]): void {
-		const needs = this.measureColumns(properties);
+		/*
+		 * 숨은 칸(코어가 안 보이는 탭을 `display: none` 으로 감춘 때, 아직 안 붙은 임베드)에서는 재지 않는다 — 상자가 없어 내용 폭을
+		 * 0 으로 읽고, 열이 하한(40px)으로 굳었다. 마지막으로 잰 폭을 그대로 쓰고
+		 * 다시 보이면 잰다. 폭이 0 이어도 상자가 있는 칸(좁힌 사이드바)은 재기가 맞으므로(`max-content`) 그대로 잰다.
+		 */
+		const measurable = hasLayoutBox(this.tableEl);
+		if (!measurable) this.remeasureOnShow = true;
+		const needs = measurable
+			? this.measureColumns(properties)
+			: properties.map((property) => this.lastAutoWidths.get(property) ?? null);
 		const last = properties.length - 1;
 
 		for (let i = 0; i < properties.length; i++) {
@@ -1874,11 +2030,39 @@ export class PlusTableView extends BasesView {
 				continue;
 			}
 
-			applyAutoWidth(this.headerCells[i]?.el, needs[i]);
-			for (const row of this.rows) applyAutoWidth(row.cells[i]?.el, needs[i]);
+			const need = needs[i];
+			// 숨은 칸에서 아직 한 번도 못 잰 열 — 칸을 건드리지 않고 보일 때 잰다.
+			if (need === null || need === undefined) continue;
+
+			if (measurable) this.lastAutoWidths.set(properties[i], need);
+			applyAutoWidth(this.headerCells[i]?.el, need);
+			for (const row of this.rows) applyAutoWidth(row.cells[i]?.el, need);
 		}
 
 		this.afterColumnWidths();
+	}
+
+	/**
+	 * 숨은 칸에서 그려 재기를 미룬 뒤 다시 보이는 때를 본다 — 웹 표준 `ResizeObserver`(그래프 뷰와 같다 · 모2)이고 정리는 `register` 가
+	 * 맡는다(성5). 미룬 것이 있을 때만 열 폭을 다시 잰다 — 다시 그리지 않는다. 창 폭을 바꾸는 것만으로는 아무것도 안 한다.
+	 * 타임라인은 이 뷰를 물려받아 같이 고쳐진다 — 생성자에서 먼저 만들어 타임라인 자기 감시보다 먼저 불린다(열 폭이 먼저 선다).
+	 */
+	private watchShow(): void {
+		const view = this.rootEl.ownerDocument?.defaultView as
+			| { ResizeObserver?: new (callback: () => void) => { observe(el: HTMLElement): void; disconnect(): void } }
+			| null
+			| undefined;
+		if (typeof view?.ResizeObserver !== 'function') return;
+
+		const observer = new view.ResizeObserver(() => {
+			if (!this.remeasureOnShow || !this.data || this.resize || !hasLayoutBox(this.tableEl)) return;
+
+			this.remeasureOnShow = false;
+			this.applyAutoWidths(this.getColumns());
+		});
+
+		observer.observe(this.rootEl);
+		this.register(() => observer.disconnect());
 	}
 
 	/**
@@ -1904,15 +2088,22 @@ export class PlusTableView extends BasesView {
 		const pending = properties.some((property, i) => !this.widths.has(property) && i !== properties.length - 1);
 		if (!pending) return needs;
 
+		/*
+		 * 재는 칸의 인라인 폭(`flex`)을 재는 동안만 걷는다 — 인라인은 어떤 클래스 규칙보다 세서 `is-measuring` 의
+		 * `max-content` 가 먹지 않는다(한 번 넓어진 열이 안 좁아진다). 전에는 CSS `!important` 로 눌렀다 — 공식 CSS lint 가
+		 * 짚는 자리라 인라인을 비우는 쪽으로 바꿨다. 다 걷은 뒤 한꺼번에 읽어 강제 리플로우는 그대로 두 번이다.
+		 */
+		const measured = properties.map((property, i) => (this.widths.has(property) ? [] : this.measuredCells(i)));
+		const held = measured.flat().map((el) => ({ el, flex: el.style.flex }));
+		for (const { el } of held) el.setCssStyles({ flex: '' });
 		this.tableEl.addClass('is-measuring');
 		try {
-			for (let i = 0; i < properties.length; i++) {
-				if (this.widths.has(properties[i])) continue;
-
-				needs[i] = this.intrinsicWidth(i);
-			}
+			measured.forEach((cells, i) => {
+				if (!this.widths.has(properties[i])) needs[i] = this.intrinsicWidth(cells);
+			});
 		} finally {
 			this.tableEl.removeClass('is-measuring');
+			for (const { el, flex } of held) el.setCssStyles({ flex });
 		}
 
 		return needs;
@@ -1933,16 +2124,39 @@ export class PlusTableView extends BasesView {
 	 * 그 열에서 가장 넓은 칸의 폭. 재는 동안 셀 자체가 `max-content` 라 상자 폭이 곧 내용 + 여백이다.
 	 * 상·하한은 네이티브와 같은 토큰 기준이다 — 한 열이 화면을 다 먹지 않게 막는다.
 	 */
-	private intrinsicWidth(index: number): number {
-		let widest = measureWidth(this.headerCells[index]?.el);
+	private intrinsicWidth(cells: HTMLElement[]): number {
+		let widest = 0;
+
+		for (const cellEl of cells) widest = Math.max(widest, measureWidth(cellEl));
+
+		return Math.min(MAX_AUTO_FIT_WIDTH, Math.max(MIN_COLUMN_WIDTH, Math.ceil(widest)));
+	}
+
+	/** 그 열에서 재는 칸 — 머리, 지금 보이는 행(접힌 그룹·풀에 남은 행 제외), 행 풀 밖의 줄(`extraMeasuredCells`). */
+	private measuredCells(index: number): HTMLElement[] {
+		const cells: HTMLElement[] = [];
+		const header = this.headerCells[index]?.el;
+		if (header) cells.push(header);
 
 		for (const row of this.rows) {
 			if (!row.entry || this.inCollapsedGroup(row)) continue;
 
-			widest = Math.max(widest, measureWidth(row.cells[index]?.el));
+			const cellEl = row.cells[index]?.el;
+			if (cellEl) cells.push(cellEl);
 		}
 
-		return Math.min(MAX_AUTO_FIT_WIDTH, Math.max(MIN_COLUMN_WIDTH, Math.ceil(widest)));
+		cells.push(...this.extraMeasuredCells(index));
+
+		return cells;
+	}
+
+	/**
+	 * 자동 폭을 잴 때 함께 재는 칸 — 행 풀(`this.rows`) **밖의** 줄이 그 열에 보이는 칸이다. 표에는 없고 타임라인이
+	 * 펼친 연관 행의 칸을 낸다(1.2 요구 35 — 안 재면 연관 이름이 쿼리 이름보다 길 때 잘렸다). 재는 동안의
+	 * `is-measuring` 규칙은 표 안의 모든 칸에 걸리므로 그 줄도 같은 방식으로 풀린다.
+	 */
+	protected extraMeasuredCells(_index: number): HTMLElement[] {
+		return [];
 	}
 
 	private onResizeStart(header: PlusHeaderCell, evt: PointerEvent): void {
@@ -2064,6 +2278,7 @@ export class PlusTableView extends BasesView {
 
 	/**
 	 * 페이저 바는 넘길 것이 있을 때만 선다. 없으면 요소를 아예 떼어 **빈 30px 띠를 남기지 않는다**(B2).
+	 * 그룹 모두 접기 단추는 머리줄로 옮겨 갔다(1.2 3차) — 그룹이 있어도 넘길 것이 없으면 바닥줄이 없다.
 	 * 오류 줄은 늘 맨 아래에 있어야 해서 함께 다시 붙인다.
 	 */
 	protected syncFooter(pager: PagerState | null): void {
@@ -2083,11 +2298,34 @@ export class PlusTableView extends BasesView {
 	}
 }
 
+/**
+ * 채움 열 표식 — `flex: 1 1 auto` 는 styles.css 의 이 클래스가 준다. 고정 값은 인라인으로 쓰지 않는다(공식 lint
+ * `no-static-styles-assignment`). 인라인 폭을 쓰는 자리는 이 표식을 걷는다 — 인라인을 비웠을 때 채움이 남지 않게.
+ */
+export const FILL_WIDTH_CLASS = 'is-fill-width';
+
 /** 확정 폭이면 그 폭으로 고정하고, 없으면 클래스가 주는 유동 배분으로 되돌린다. */
 function applyWidth(el: HTMLElement | undefined, width: number | undefined): void {
 	if (!el) return;
 
+	el.removeClass(FILL_WIDTH_CLASS);
 	el.setCssStyles({ flex: typeof width === 'number' ? `0 0 ${width}px` : '' });
+}
+
+/** 한 칸의 폭 규칙을 다른 칸에 베낀다 — 인라인 폭과 채움 표식을 함께(타임라인 연관 행이 윗줄 칸을 따른다). */
+export function copyColumnWidth(source: HTMLElement | undefined, target: HTMLElement): void {
+	target.setCssStyles({ flex: source?.style.flex ?? '' });
+	target.toggleClass(FILL_WIDTH_CLASS, !!source && source.hasClass(FILL_WIDTH_CLASS));
+}
+
+/**
+ * 상자가 있는가 — `display: none` 조상 아래(안 보이는 탭)거나 문서에 안 붙었으면 상자가 없어 무엇을 재도 0 이다.
+ * 능력으로 본다 — 노드 하네스 요소에는 `getClientRects` 가 없고 그때는 잴 수 있다고 친다(폭은 검사가 직접 넣는다).
+ */
+function hasLayoutBox(el: HTMLElement): boolean {
+	const measurable = el as { getClientRects?: () => { length: number } };
+
+	return typeof measurable.getClientRects !== 'function' || measurable.getClientRects().length > 0;
 }
 
 /**
@@ -2097,6 +2335,7 @@ function applyWidth(el: HTMLElement | undefined, width: number | undefined): voi
 function applyAutoWidth(el: HTMLElement | undefined, width: number): void {
 	if (!el) return;
 
+	el.removeClass(FILL_WIDTH_CLASS);
 	el.setCssStyles({ flex: `0 0 ${width}px` });
 }
 
@@ -2107,7 +2346,8 @@ function applyAutoWidth(el: HTMLElement | undefined, width: number): void {
 function applyFillWidth(el: HTMLElement | undefined): void {
 	if (!el) return;
 
-	el.setCssStyles({ flex: '1 1 auto' });
+	el.setCssStyles({ flex: '' });
+	el.addClass(FILL_WIDTH_CLASS);
 }
 
 /**
@@ -2158,23 +2398,24 @@ function editKeyOf(entry: BasesEntry, property: BasesPropertyId | null): string 
 	return `${entry.file?.path ?? ''}\n${property ?? ''}`;
 }
 
+/** 그 요소 안에 지금 포커스가 있는가 — 요소가 사는 문서의 것을 본다(팝아웃 창은 문서가 따로다). */
+function holdsFocus(el: HTMLElement): boolean {
+	const active = el.ownerDocument?.activeElement ?? null;
+
+	return active !== null && el.contains(active);
+}
+
 /**
- * 지금 그 상자에 붙어 있는 마지막 **행**. 뒤에서부터 훑다가 행을 만나면 멈춘다.
- *
- * "마지막 자식"으로 잡으면 안 된다 — 행 상자에는 행 아닌 것도 산다(드롭 표시자·그룹 헤딩·그룹 푸터).
- * 지금은 표시자가 맨 앞이라 우연히 맞지만, 끝에 무엇이든 하나 더 붙는 순간 그룹의 끝이 그것을 집는다
- * (묶음 6 담당이 실물 교차 확인에서 짚어 준 자리다).
+ * `prev` 와 `el` 사이에 낀 형제들을 상자 맨 뒤로 보낸다 — `el` 을 옮기지 않고 `prev` 바로 뒤로 오게 한다.
+ * `el` 이 `prev` 뒤에 없으면(끝까지 가도 못 만나면) 아무것도 하지 않는다 — 그때는 부르는 쪽이 평소대로 옮긴다.
  */
-function lastRowOf(el: HTMLElement): HTMLElement | null {
-	const kids = (el as { children?: ArrayLike<unknown> }).children;
-	if (!kids) return null;
+function moveBetweenToEnd(parent: HTMLElement, prev: Node, el: HTMLElement): void {
+	const between: ChildNode[] = [];
+	for (let node = prev.nextSibling; node && node !== el; node = node.nextSibling) between.push(node);
 
-	for (let i = kids.length - 1; i >= 0; i--) {
-		const kid = kids[i] as (HTMLElement & { hasClass?: (cls: string) => boolean }) | undefined;
-		if (typeof kid?.hasClass === 'function' && kid.hasClass('bases-plus-row')) return kid;
-	}
+	if (between.length === 0 || between[between.length - 1].nextSibling !== el) return;
 
-	return null;
+	for (const node of between) parent.appendChild(node);
 }
 
 /** 화면 상자. 레이아웃이 없는 하네스에서는 0 이 나오므로 능력으로 확인한다. */
@@ -2230,66 +2471,96 @@ function releasePointer(el: HTMLElement | undefined, pointerId: number): void {
  *
  * 행 제한은 **드롭다운 하나**다. F3(전체 페이징)과 F10(그룹 페이징)이 배타라는 규칙이 UI 구조 자체가 되어
  * 잘못된 조합이 표현조차 안 된다(디자인 B1 · 대원칙).
+ *
+ * 칸은 묶음별 부품으로 낸다(1.2 3차 — 옵션 묶기를 나머지 뷰로). 표는 이 부품을 묶음에 담아 내고, 타임라인은 같은 부품 사이에
+ * 자기 묶음을 끼워 낸다 — 표의 칸 정의는 이 한 곳이다. 키·종류·기본값은 묶기 전과 같다.
  */
-export function tableViewOptions(config: BasesViewConfig, host: PlusTableHost): BasesAllOptions[] {
+export function tableOptionParts(
+	config: BasesViewConfig,
+	host: PlusTableHost
+): { top: BasesAllOptions[]; display: BasesOptions[]; order: BasesOptions[] } {
 	const placeholder = (key: string): string =>
 		String(resolvePageSize(config?.get(key), host.getDefaultPageSize()));
 
-	return [
-		{
-			type: 'dropdown',
-			key: OPEN_MODE_KEY,
-			// 행을 누를 때마다 걸리는 설정이라 가장 자주 바뀐다 — 그래서 맨 위다(G1).
-			displayName: t('Open rows with'),
-			default: DEFAULT_OPEN_MODE,
-			options: openModeChoices(),
-		},
-		{
-			type: 'dropdown',
-			key: ROW_LIMIT_KEY,
-			displayName: t('Row limit'),
-			// 기본이 `Show all` 이다 — 잘라야 할 만큼 큰 base 는 네이티브 툴바의 결과 수 제한이 이미 맡는다(B1).
-			default: 'all',
-			options: translateChoices(ROW_LIMIT_CHOICES),
-		},
-		{
-			type: 'text',
-			key: PAGE_SIZE_KEY,
-			displayName: t('Rows per page'),
-			// 입력칸은 문자열만 보여 준다(app.js 오프셋 2480068) — 예전 숫자 값은 칸이 비어 보이므로,
-			// 비었을 때 실제로 적용되는 값(= 설정 탭 기본값)을 자리표시자로 띄워 화면과 동작이 어긋나지 않게 한다.
-			placeholder: placeholder(PAGE_SIZE_KEY),
-			shouldHide: () => resolveRowLimit(config) !== 'pages',
-		},
-		{
-			type: 'text',
-			key: GROUP_SIZE_KEY,
-			// F9 와 F10 이 같은 숫자를 쓴다 — 다른 것은 남은 행에 닿는 방법뿐이다(B1).
-			displayName: t('Rows per group'),
-			placeholder: placeholder(GROUP_SIZE_KEY),
-			shouldHide: () => {
-				const mode = resolveRowLimit(config);
-
-				return mode !== 'group-top' && mode !== 'group-pages';
+	return {
+		top: [
+			{
+				type: 'dropdown',
+				key: OPEN_MODE_KEY,
+				// 행을 누를 때마다 걸리는 설정이라 가장 자주 바뀐다 — 그래서 맨 위다(G1).
+				displayName: t('Open rows with'),
+				default: DEFAULT_OPEN_MODE,
+				options: openModeChoices(),
 			},
-		},
-		{
-			type: 'toggle',
-			key: MANUAL_ORDER_ENABLED_KEY,
-			displayName: t('Manual order'),
-			default: false,
-		},
-		{
-			type: 'toggle',
-			key: GROUP_ORDER_ENABLED_KEY,
-			// 행 순서와 **독립된 축**이라 옵션도 따로 둔다(마스터 추가 요구).
-			// 그룹이 없을 때도 감추지 않는다 — 조용히 사라지면 사용자가 옵션을 찾아 헤맨다(C1 과 같은 판단).
-			displayName: t('Group manual order'),
-			default: false,
-		},
-		// 그룹에 넣는 방법 — 그룹 이동(이름·손잡이 끌기)과 그룹 `+` 가 읽는다. 정의는 groupSeed 한 곳이다.
-		// 그룹 기준에 쓸 수 있으면(노트 속성·태그·폴더) 감춘다 — 그 기준이 먼저라 이 옵션을 읽지 않는다.
-		...groupSeedOptions(config),
+			/*
+			 * 그룹에 넣는 방법 — 그룹 이동(이름·손잡이 끌기)과 그룹 `+` 가 읽는다. 정의는 groupSeed 한 곳이다.
+			 * 그룹 기준에 쓸 수 있으면(노트 속성·태그·폴더) 감춘다 — 그 기준이 먼저라 이 옵션을 읽지 않는다.
+			 * 보일 때는 이것 없이 행을 다른 그룹으로 못 옮기는 표라 묶지 않고 위에 둔다(칸반과 같은 자리 · 접힌 묶음 안에 두면
+			 * 안내가 가리키는 칸이 안 보인다).
+			 */
+			...groupSeedOptions(config),
+		],
+		display: [
+			{
+				type: 'dropdown',
+				key: ROW_LIMIT_KEY,
+				displayName: t('Row limit'),
+				// 기본이 `Show all` 이다 — 잘라야 할 만큼 큰 base 는 네이티브 툴바의 결과 수 제한이 이미 맡는다(B1).
+				default: 'all',
+				options: translateChoices(ROW_LIMIT_CHOICES),
+			},
+			{
+				type: 'text',
+				key: PAGE_SIZE_KEY,
+				displayName: t('Rows per page'),
+				// 입력칸은 문자열만 보여 준다(app.js 오프셋 2480068) — 예전 숫자 값은 칸이 비어 보이므로,
+				// 비었을 때 실제로 적용되는 값(= 설정 탭 기본값)을 자리표시자로 띄워 화면과 동작이 어긋나지 않게 한다.
+				placeholder: placeholder(PAGE_SIZE_KEY),
+				shouldHide: () => resolveRowLimit(config) !== 'pages',
+			},
+			{
+				type: 'text',
+				key: GROUP_SIZE_KEY,
+				// F9 와 F10 이 같은 숫자를 쓴다 — 다른 것은 남은 행에 닿는 방법뿐이다(B1).
+				displayName: t('Rows per group'),
+				placeholder: placeholder(GROUP_SIZE_KEY),
+				shouldHide: () => {
+					const mode = resolveRowLimit(config);
+
+					return mode !== 'group-top' && mode !== 'group-pages';
+				},
+			},
+		],
+		order: [
+			{
+				type: 'toggle',
+				key: MANUAL_ORDER_ENABLED_KEY,
+				displayName: t('Manual order'),
+				default: false,
+			},
+			{
+				type: 'toggle',
+				key: GROUP_ORDER_ENABLED_KEY,
+				// 행 순서와 **독립된 축**이라 옵션도 따로 둔다(마스터 추가 요구).
+				// 그룹이 없을 때도 감추지 않는다 — 조용히 사라지면 사용자가 옵션을 찾아 헤맨다(C1 과 같은 판단).
+				displayName: t('Group manual order'),
+				default: false,
+			},
+		],
+	};
+}
+
+/**
+ * 표 뷰 옵션 — 묶지 않는 둘(열기 방식, 그룹 대상 속성)과 묶음 둘(`Display` 행 자르기, `Order` 수동 순서).
+ * 묶음 이름과 차례는 다섯 뷰 공용이다(`OPTION_GROUPS`, 팀 결정 7). `Row limit` 은 칸반 `Card limit` 과 같은 일이라 같은 묶음이다.
+ */
+export function tableViewOptions(config: BasesViewConfig, host: PlusTableHost): BasesAllOptions[] {
+	const parts = tableOptionParts(config, host);
+
+	return [
+		...parts.top,
+		optionGroup(OPTION_GROUPS.display, parts.display),
+		optionGroup(OPTION_GROUPS.order, parts.order),
 	];
 }
 

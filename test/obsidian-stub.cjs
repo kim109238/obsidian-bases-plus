@@ -135,20 +135,44 @@ class FakeEl {
 		 * 그 요소로 안 온다. 갱신마다 요소를 다시 append 하는 우리 구조에서는 드래그가 그 순간 끊긴다.
 		 * 스텁이 이걸 흉내 내지 않으면 "떼도 안 끝나는 드래그"가 하네스를 그냥 통과한다(마스터 4차 4·5번).
 		 */
+		this.insertBefore(el, null);
+		return el;
+	}
+
+	/**
+	 * 실물 DOM 표준. `ref` 앞에 넣고, null 이면 맨 뒤다. 붙어 있는 노드면 **옮기기**다 — 실물은 그때 그 서브트리의
+	 * 포인터 캡처를 놓고(위 appendChild) **그 안의 포커스를 blur 한다**(크로미움 149 CDP 실측 — 포커스된 입력이 든
+	 * 행을 같은 부모에 다시 append 하자 blur, activeElement BODY). 1.1 까지 이 blur 는 "알려진 빈틈"으로 막아 뒀다 —
+	 * 표가 갱신마다 행을 다시 붙여 기존 검사 3건([20]·[104])이 실물 동작대로 빨개졌기 때문이다. 1.2 요구 11 에서
+	 * 행 세우기를 "제자리면 옮기지 않는다"로 고치며 빈틈을 닫았다. 다시 관대하게 두면 그 결함이 하네스를 통과한다.
+	 */
+	insertBefore(el, ref) {
+		// 실물 사양 그대로 — 자기 앞에 넣으라면 자기 다음 형제 앞이다(그래도 옮기기라 blur 는 난다).
+		if (ref === el) ref = el.nextSibling;
 		if (el.parent) {
+			el.blurIfFocusedWithin();
 			el.parent.children = el.parent.children.filter((c) => c !== el);
 			el.releaseCaptureTree();
-			/*
-			 * **알려진 빈틈**: 실물은 붙어 있는 노드를 다시 붙일 때도(옮기기) 그 안의 포커스를 blur 한다
-			 * (크로미움 149 CDP 실측 — 포커스된 입력이 든 행을 같은 부모에 다시 append 하자 blur, activeElement BODY).
-			 * 표는 갱신마다 행을 다시 append 하므로 실물에서는 편집 중 갱신이 오면 편집기가 blur 로 확정된다.
-			 * 여기서 그것까지 흉내 내면 "갱신이 와도 편집기가 산다"는 기존 검사 3건([20]·[104])이 그 실물 동작
-			 * 때문에 빨개진다 — 행 배치(표 `syncGroups`·타임라인 연관 행)를 고치는 별건이라 이번에는 막아 두었다.
-			 */
 		}
 		el.parent = this;
-		this.children.push(el);
+		const at = ref ? this.children.indexOf(ref) : -1;
+		if (at === -1) this.children.push(el);
+		else this.children.splice(at, 0, el);
 		return el;
+	}
+
+	/** 실물 DOM 표준 표면 — 행 세우기가 "이미 제자리인가"를 이웃으로 본다. */
+	get parentNode() { return this.parent; }
+	get firstChild() { return this.children[0] || null; }
+	get nextSibling() {
+		if (!this.parent) return null;
+		const kids = this.parent.children;
+		return kids[kids.indexOf(this) + 1] || null;
+	}
+	/** 실물 DOM 표준 — 자기 자신도 포함한다. */
+	contains(other) {
+		for (let el = other; el; el = el.parent) if (el === this) return true;
+		return false;
 	}
 
 	/**
@@ -203,13 +227,17 @@ class FakeEl {
 	setText(t) { this.text = String(t); this.children = []; }
 	/** 실제 DOM 과 같이 하위 텍스트를 모두 이어 준다 — 편집 시작값이 이 값으로 잡힌다. */
 	get textContent() { return this.text || this.children.map((c) => c.textContent).join(''); }
-	/** 입력 요소용 최소 표면. 앞서 포커스를 쥔 요소는 blur 된다(위 `blurIfFocusedWithin` 주석). */
-	focus() {
+	/**
+	 * 입력 요소용 최소 표면. 앞서 포커스를 쥔 요소는 blur 된다(위 `blurIfFocusedWithin` 주석). 실물처럼 옵션(`preventScroll`)을 받고
+	 * 마지막 옵션을 남긴다 — 스크롤은 흉내 내지 않으니 "칸을 밀지 말라고 했는가" 는 이것으로 본다(알약 칸 `refocus`).
+	 */
+	focus(options) {
 		const doc = global.document;
 		const previous = doc && doc.activeElement;
 		if (previous && previous !== this && previous.focused) previous.blur();
 		if (doc) doc.activeElement = this;
 		this.focused = true;
+		this.focusOptions = options || null;
 		this.dispatch('focus');
 	}
 	/** 실물처럼 blur 이벤트까지 낸다 — 코드가 blur() 로 편집을 끝내는 경로가 있다. */
@@ -353,10 +381,8 @@ class FakeEl {
 
 	/** 실물 DOM 표준. 코어 `View.addAction` 이 액션 묶음 맨 앞에 넣을 때 쓴다(app.js 오프셋 1083488). */
 	prepend(el) {
-		if (el.parent) el.parent.children = el.parent.children.filter((c) => c !== el);
-		el.parent = this;
-		this.children.unshift(el);
-		return el;
+		// 옮기기다 — 실물처럼 그 안의 포커스가 blur 된다(insertBefore 주석).
+		return this.insertBefore(el, this.firstChild);
 	}
 
 	/** 하위 트리에서 클래스로 찾기 — 검증용. */
@@ -524,9 +550,52 @@ Object.defineProperty(BasesQueryResult.prototype, 'groupedData', {
 	configurable: true,
 });
 
+/**
+ * 키 스코프 — 코어 `Scope` 와 같은 판정이다(1.15.1 app.js 오프셋 1129301 `handleKey`, 1131397 `getModifiers`).
+ * 등록 차례대로 훑어 **처음 맞는 항목이 답한다**. 키가 정해진 항목이 맞으면 그 함수가 undefined 를 돌려줘도
+ * 부모로 넘기지 않는다 — 그래서 모달의 Esc 는 코어가 생성자에서 먼저 등록한 것이 늘 이긴다.
+ */
+class Scope {
+	constructor(parent) { this.parent = parent; this.keys = []; }
+	register(modifiers, key, func) {
+		const handler = { scope: this, modifiers: modifiers ? Scope.compileModifiers(modifiers) : null, key, func };
+		this.keys.push(handler);
+		return handler;
+	}
+	unregister(handler) { this.keys = this.keys.filter((item) => item !== handler); }
+	handleKey(evt, info) {
+		for (const item of this.keys) {
+			if (item.modifiers !== null && item.modifiers !== info.modifiers) continue;
+			if (item.key && item.key !== info.vkey && !(info.key && item.key.toLowerCase() === info.key.toLowerCase())) continue;
+			const result = item.func(evt, info);
+			if (result !== undefined || item.key !== null || item.modifiers !== null) return result;
+		}
+		if (this.parent) return this.parent.handleKey(evt, info);
+	}
+	static compileModifiers(list) { return list.slice().sort().join(','); }
+	/** 키보드 이벤트의 수식 키 — 코어 키맵이 스코프에 넘기는 `modifiers` 값이다. */
+	static getModifiers(evt) {
+		const list = [];
+		if (evt.ctrlKey) list.push('Ctrl');
+		if (evt.metaKey) list.push('Meta');
+		if (evt.altKey) list.push('Alt');
+		if (evt.shiftKey) list.push('Shift');
+		return Scope.compileModifiers(list);
+	}
+}
+
+/**
+ * 닫히는 길도 실물과 같게 둔다 — 코어 `Modal`(공개 이름 `Modal:()=>ei`, 1.15.1 오프셋 2414771)은 생성자에서
+ * `scope.register([], "Escape", this.onEscapeKey.bind(this))` 하고(오프셋 1196606), `onEscapeKey` 는
+ * `defaultPrevented` 만 보고 닫는다(오프셋 1199220). 열 때 키맵에 스코프를 올리고 닫을 때 내린다(오프셋 1197936).
+ * 이 길이 없던 스텁은 **"남이 쏜 가짜 Esc 가 모달을 닫는다"** 를 하네스에서 절대 못 냈다(1.2 항목 2·3).
+ * 키맵(`app.keymap`)은 실브라우저 부트가 세운다. 노드 검사에는 없어서 그 자리를 건너뛴다.
+ */
 class Modal {
 	constructor(app) {
 		this.app = app;
+		this.scope = new Scope();
+		this.scope.register([], 'Escape', this.onEscapeKey.bind(this));
 		this.containerEl = new FakeEl('div', 'modal-container');
 		this.modalEl = this.containerEl.createDiv('modal');
 		this.closeButtonEl = this.modalEl.createDiv('modal-header-button mod-raised clickable-icon');
@@ -537,8 +606,21 @@ class Modal {
 		Modal.instances.push(this);
 	}
 	setTitle(t) { this.titleEl.setText(t); return this; }
-	open() { this.isOpen = true; if (this.onOpen) this.onOpen(); }
-	close() { this.isOpen = false; if (this.onClose) this.onClose(); }
+	open() {
+		this.isOpen = true;
+		if (this.app && this.app.keymap) this.app.keymap.pushScope(this.scope);
+		if (this.onOpen) this.onOpen();
+	}
+	close() {
+		this.isOpen = false;
+		if (this.app && this.app.keymap) this.app.keymap.popScope(this.scope);
+		if (this.onClose) this.onClose();
+	}
+	onEscapeKey(evt) {
+		if (evt.defaultPrevented) return;
+		evt.preventDefault();
+		this.close();
+	}
 }
 Modal.instances = [];
 
@@ -657,13 +739,59 @@ WorkspaceLeaf.openFileThrows = false;
  * 서브클래스가 준다. 기본 `selectSuggestion` 은 값을 입력칸에 넣고 팝업을 닫는다.
  * 스텁이 이 표면을 안 가지면 이 클래스를 상속하는 코드가 **모듈 로드 시점에** 터진다.
  */
+/**
+ * 제안 창 — **키 경로까지 실물대로** 둔다(1.15.0 app.js `Sl`·`yd`·`jo`, 오프셋 1235049 · 1624000 부근).
+ * - 생성자에서 자기 스코프에 ↑↓·Enter(목록 `yd`)를, 그다음 Esc(창 `Sl`)를 등록한다. Enter 는 조합 중이 아니면 **강조된 줄**을
+ *   고르고, Esc 는 창을 닫는다. 둘 다 false 를 돌려 코어 키맵이 전파를 끊는다 — 칸의 keydown 처리기에는 오지 않는다
+ * - 목록을 채우면 첫 줄이 강조된다(`setSuggestions` 의 `setSelectedItem(0)`). 비면 창을 닫는다
+ * - 열 때 키맵에 스코프를 올리고 닫을 때 내린다. 키맵은 실브라우저 부트(`app.keymap`)가 세우고, 노드에서는 이 모듈의
+ *   `pressKey` 가 쓰는 대역 더미에 올린다
+ * 이 길이 없던 스텁은 "칸에 Enter·Esc 를 바로 보낸다" 로 검사해 코어가 먼저 키를 가져가는 결함을 못 냈다.
+ */
+const fallbackScopes = [];
+
 class PopoverSuggest {
-	constructor(app) {
+	constructor(app, scope) {
 		this.app = app;
 		this.isOpen = false;
+		this.scope = new Scope(scope);
+		// 목록 상태는 실물처럼 `suggestions` 아래에 둔다(코어 `yd` 의 values·selectedItem) — 하위 클래스 필드와 이름이 부딪치지 않게.
+		const list = (this.suggestions = { values: [], selectedItem: 0 });
+		this.scope.register([], 'ArrowUp', (evt) => { if (!evt.isComposing) { list.selectedItem = Math.max(0, list.selectedItem - 1); return false; } });
+		this.scope.register([], 'ArrowDown', (evt) => { if (!evt.isComposing) { list.selectedItem = Math.min(list.values.length - 1, list.selectedItem + 1); return false; } });
+		this.scope.register([], 'Enter', (evt) => { if (!evt.isComposing) { this.useSelectedItem(evt); return false; } });
+		this.scope.register([], 'Escape', (evt) => { this.onEscapeKey(evt); return false; });
 	}
-	open() { this.isOpen = true; }
-	close() { this.isOpen = false; }
+	onEscapeKey() { this.close(); }
+	useSelectedItem(evt) {
+		const value = this.suggestions.values[this.suggestions.selectedItem];
+		if (value === undefined) return false;
+		this.selectSuggestion(value, evt);
+		return true;
+	}
+	open() {
+		if (this.isOpen) return;
+		this.isOpen = true;
+		const keymap = this.app && this.app.keymap;
+		if (keymap) keymap.pushScope(this.scope);
+		else fallbackScopes.push(this.scope);
+	}
+	close() {
+		const keymap = this.app && this.app.keymap;
+		if (keymap) keymap.popScope(this.scope);
+		else {
+			const at = fallbackScopes.lastIndexOf(this.scope);
+			if (at !== -1) fallbackScopes.splice(at, 1);
+		}
+		this.isOpen = false;
+		this.suggestions.values = [];
+	}
+}
+
+/** 실물 `isActiveElement` — 포커스를 쥔 요소인가. 실물 DOM 이든 FakeEl 이든 문서의 activeElement 로 본다. */
+function isActive(el) {
+	const doc = (el && el.ownerDocument) || global.document;
+	return !!doc && doc.activeElement === el;
 }
 
 class AbstractInputSuggest extends PopoverSuggest {
@@ -671,7 +799,24 @@ class AbstractInputSuggest extends PopoverSuggest {
 		super(app);
 		this.textInputEl = textInputEl;
 		this.limit = 100;
+		// 코어와 같다 — 치면 다시 걸러 열고, 포커스가 오면 바로 연다(데스크톱), 칸을 떠나면 닫는다.
+		textInputEl.addEventListener('input', () => this.onInputChange());
+		textInputEl.addEventListener('focus', () => this.onInputChange());
+		textInputEl.addEventListener('blur', () => this.close());
 		AbstractInputSuggest.instances.push(this);
+	}
+	onInputChange() {
+		if (!isActive(this.textInputEl)) return;
+		this.showSuggestions(this.getSuggestions(this.getValue()) || []);
+	}
+	showSuggestions(values) {
+		if (values.length === 0) {
+			this.close();
+			return;
+		}
+		this.suggestions.values = this.limit > 0 ? values.slice(0, this.limit) : values;
+		this.suggestions.selectedItem = 0;
+		this.open();
 	}
 	setValue(value) { this.textInputEl.value = value; }
 	getValue() { return this.textInputEl.value; }
@@ -683,6 +828,29 @@ class AbstractInputSuggest extends PopoverSuggest {
 	}
 }
 AbstractInputSuggest.instances = [];
+
+/**
+ * 노드 검사의 키 누르기 — 코어 키맵 순서다(1.15.0 app.js `onKeyEvent`: window 캡처에서 맨 위 스코프가 먼저 받고, false 면
+ * preventDefault + stopPropagation). 맨 위 스코프가 가져가면 대상 요소에는 오지 않는다. 실브라우저는 부트의 키맵이 같은 일을 한다.
+ */
+function pressKey(target, init) {
+	const event = makeEvent('keydown', init);
+	const scope = fallbackScopes[fallbackScopes.length - 1];
+	if (scope) {
+		const info = { modifiers: Scope.getModifiers(event), key: event.key, vkey: event.key };
+		if (scope.handleKey(event, info) === false) {
+			event.preventDefault();
+			event.stopPropagation();
+			return event;
+		}
+	}
+	return target.bubble('keydown', init);
+}
+
+/** 구획 사이에 열린 제안 창의 스코프가 새지 않게 비운다(run.cjs `resetStubs`). */
+function resetScopes() {
+	fallbackScopes.length = 0;
+}
 
 class Notice {
 	constructor(message) { this.message = message; Notice.messages.push(message); }
@@ -812,12 +980,29 @@ class DateValue extends StringValue {
 }
 DateValue.type = 'Date';
 class LinkValue extends StringValue {
-	constructor(raw, display) { super(raw); this.display = display; }
-	renderTo(el) { el.createSpan({ cls: 'internal-link', text: this.display || String(this.data) }); }
-	/** 실물은 `[[..]]` 안쪽을 링크텍스트로 읽는다 — 아니면 null 이라 호출부가 문자열로 떨어진다. */
+	/** 실물 생성자 형상 그대로다(1.15.0 app.js 오프셋 1979198) — `(app, 링크 경로, 원본 경로, 별칭 StringValue|null)`. */
+	constructor(app, data, sourcePath, display) {
+		super(data);
+		this.app = app;
+		this.sourcePath = sourcePath;
+		this.display = display || null;
+	}
+	/** 실물은 **저장 원문**을 낸다 — `[[경로|별칭]]`. 안쪽 글자만 내면 링크 칸을 고칠 때 원문을 잃는 결함을 하네스가 못 본다. */
+	toString() { return `[[${this.data}${this.display ? '|' + this.display : ''}]]`; }
+	renderTo(el) { el.createSpan({ cls: 'internal-link', text: this.display ? String(this.display) : String(this.data) }); }
+	/** 실물과 같은 판정 — 앞뒤가 정확히 `[[`·`]]` 일 때만(다듬지 않는다), 마지막 `|` 뒤가 별칭이다. 아니면 null. */
 	static parseFromString(app, input, sourcePath) {
-		const match = /^\[\[([^\]|]+)(?:\|([^\]]+))?\]\]$/.exec(String(input).trim());
-		return match ? new LinkValue(match[1], match[2] || match[1]) : null;
+		const text = String(input);
+		if (!text.startsWith('[[') || !text.endsWith(']]')) return null;
+
+		let inner = text.slice(2, -2);
+		let display = null;
+		const bar = inner.lastIndexOf('|');
+		if (bar !== -1) {
+			display = new StringValue(inner.substring(bar + 1));
+			inner = inner.substring(0, bar);
+		}
+		return new LinkValue(app, inner, sourcePath, display);
 	}
 }
 LinkValue.type = 'Link';
@@ -825,6 +1010,12 @@ class NullValue extends Value {
 	toString() { return 'null'; }
 	renderTo() {}
 }
+/** 실물 생성자는 객체 하나를 받는다(1.15.0 app.js `ObjectValue:()=>Bi` → `constructor(e)`) — d.ts 는 생성자를 안 적었다. */
+class ObjectValue extends Value {
+	constructor(data) { super(); this.data = data; }
+	toString() { return JSON.stringify(this.data); }
+}
+ObjectValue.type = 'Object';
 NullValue.type = 'Null';
 NullValue.value = new NullValue();
 
@@ -863,18 +1054,50 @@ function setTooltip(el, tooltip, options) {
 	if (opts.gap) el.attrs['data-tooltip-gap'] = String(opts.gap);
 }
 
-/** 실물과 같은 규칙 — 첫 점 앞이 출처(note·file·formula), 뒤가 속성 이름이다(obsidian.d.ts `BasesPropertyId`). */
+/**
+ * 실물과 같은 규칙(1.15.0 app.js 오프셋 2093303 `Ct` = 공개 `parsePropertyId`) — 첫 점 앞이 출처(note·file·formula)이고,
+ * **점이 없거나 그 셋이 아니면 통째로 노트 속성**이다(`시작` → `{ note, 시작 }`, `status.sub` → `{ note, status.sub }`).
+ * 예전 스텁은 점이 없으면 엉뚱한 출처를 내어, 접두 없는 id(코어가 `.base` 의 `order` 에 그렇게 적는다)를 다루는 길을 못 봤다.
+ */
 function parsePropertyId(propertyId) {
-	const at = String(propertyId).indexOf('.');
-	return { type: propertyId.slice(0, at), name: propertyId.slice(at + 1) };
+	const id = String(propertyId);
+	const at = id.indexOf('.');
+	if (at === -1) return { type: 'note', name: id };
+
+	const type = id.slice(0, at);
+	return type !== 'note' && type !== 'formula' && type !== 'file' ? { type: 'note', name: id } : { type, name: id.slice(at + 1) };
+}
+
+/**
+ * 노트의 태그 전부 — 실물 그대로다(d.ts `getAllTags`, 1.15.0 app.js 오프셋 729636 `Jl`). 프론트매터 태그를 먼저
+ * (`/^tags$/i` 키, 글자 하나면 그 하나, 목록이면 글자 항목만, 앞뒤 공백을 떼고 빈 것과 공백이 든 것을 빼고 `#` 을 붙인다 —
+ * `Qu`·`z2`), 그다음 본문 인라인 태그(`cache.tags[].tag`, `#` 이 붙어 있다)를 잇는다. 캐시가 없으면 null.
+ */
+function getAllTags(cache) {
+	if (!cache) return null;
+
+	const out = [];
+	const frontmatter = cache.frontmatter;
+	const key = frontmatter ? Object.keys(frontmatter).find((name) => /^tags$/i.test(name)) : undefined;
+	const raw = key === undefined ? null : frontmatter[key];
+	const items = !raw ? [] : typeof raw === 'string' ? [raw.trim()] : Array.isArray(raw) ? raw.filter((item) => typeof item === 'string').map((item) => item.trim()) : [];
+	for (const item of items) {
+		if (item && item.indexOf(' ') === -1) out.push(item.charAt(0) === '#' ? item : '#' + item);
+	}
+	for (const tag of cache.tags || []) out.push(tag.tag);
+
+	return out;
 }
 
 module.exports = {
 	FakeEl,
 	resetPointers,
+	resetScopes,
+	pressKey,
 	Component,
 	BasesView,
 	Modal,
+	Scope,
 	Menu,
 	PopoverSuggest,
 	AbstractInputSuggest,
@@ -893,6 +1116,7 @@ module.exports = {
 	getLanguage,
 	setLanguage,
 	parsePropertyId,
+	getAllTags,
 	getLinkpath,
 	Value,
 	StringValue,
@@ -903,6 +1127,7 @@ module.exports = {
 	DateValue,
 	LinkValue,
 	NullValue,
+	ObjectValue,
 	TFile,
 	TFolder,
 };

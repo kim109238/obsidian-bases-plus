@@ -49,7 +49,9 @@ Module._load = function (request, parent, isMain) {
 const { FakeEl, Modal, Menu } = stub;
 global.document = { addEventListener() {}, removeEventListener() {} };
 // 실물에 늘 있는 전역 — 타이머를 `window.setTimeout` 으로 부르는 경로가 여기서도 살아야 한다(run.cjs 와 같은 자리).
-global.window = { setTimeout, clearTimeout, setInterval, clearInterval };
+// `window.document` 도 둔다 — 플러그인 onload 가 `window.document` 에 리스너를 건다(파일 메뉴 감시 · lint 수정 7f2b631 이 `document` 를
+// `window.document` 로 바꿨다). 없으면 모든 모드가 onload 에서 멈춘다.
+global.window = { setTimeout, clearTimeout, setInterval, clearInterval, document: global.document };
 
 // ── 값 스텁 — 실물 Value 처럼 renderTo 로 그리고 static type 이 값 타입이 된다 ────────────────
 class StubValue {
@@ -443,11 +445,15 @@ function calendarEntries() {
 	}));
 }
 
-/** 태스크가 든 볼트 — 자체 파서 경로(메타데이터 캐시 + 본문 읽기)를 그대로 태운다. */
-function calendarVault(entries) {
+/**
+ * 태스크가 든 볼트 — 자체 파서 경로(메타데이터 캐시 + 본문 읽기)를 그대로 태운다.
+ * @param ends 완료일·취소일(그 달의 일). README 그림은 셋 다 기한과 같은 날로 둔다(`calendarReadme`).
+ */
+function calendarVault(entries, ends) {
 	const host = entries[0].file;
 	const contents = {};
 	const caches = {};
+	const { done, cancelled } = ends || { done: 16, cancelled: 17 };
 
 	/*
 	 * 완료일·취소일을 **기한과 다른 날**로 둔다(1.1 달력-1). 셋 다 같은 날이면 "상태가 칸을 정한다"는
@@ -456,8 +462,8 @@ function calendarVault(entries) {
 	contents[host.path] = [
 		'# 업무',
 		`- [ ] 측정 기준 정리 📅 ${calDay(14)}`,
-		`- [x] 코워크 이관 📅 ${calDay(14)} ✅ ${calDay(16)}`,
-		`- [-] 취소된 일 📅 ${calDay(14)} ❌ ${calDay(17)}`,
+		`- [x] 코워크 이관 📅 ${calDay(14)} ✅ ${calDay(done)}`,
+		`- [-] 취소된 일 📅 ${calDay(14)} ❌ ${calDay(cancelled)}`,
 	].join('\n');
 	caches[host.path] = {
 		listItems: [
@@ -476,9 +482,10 @@ function calendarVault(entries) {
 /** 태스크는 **선수집 후 렌더 2단**이라 한 틱 기다려야 화면에 선다(함정 C). */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 320));
 
-async function mountCalendar(stored, properties) {
-	const entries = calendarEntries();
-	const vault = calendarVault(entries);
+/** @param sample 표본을 갈아 끼울 때 — `{ entries, ends }`(README 그림). 없으면 검사용 표본 그대로다. */
+async function mountCalendar(stored, properties, sample) {
+	const entries = sample ? sample.entries : calendarEntries();
+	const vault = calendarVault(entries, sample && sample.ends);
 	const mounted = await mountView(
 		Object.assign({}, CALENDAR_STORED, stored),
 		{ data: entries, properties: properties || CALENDAR_PROPS },
@@ -489,6 +496,29 @@ async function mountCalendar(stored, properties) {
 	await settle();
 
 	return mounted;
+}
+
+/**
+ * README 그림의 오늘 — 처음 README 그림을 찍은 날이다. 달력은 이번 달을 그리므로 날을 정해 두어야 다시 찍어도
+ * 같은 달·같은 오늘 칸이 나오고, 바뀐 화면만 그림에서 달라진다.
+ */
+const README_TODAY = new Date(2026, 7, 13, 12);
+
+/**
+ * 이 블록 동안 오늘을 `today` 로 둔다. 얼리지 않고 상수만큼 민다(run.cjs `withToday` 와 같은 방식) — 경과 시간을
+ * 보는 코드와 `settle` 타이머가 그대로 산다. 밀기 전에 만든 날짜도 `instanceof Date` 를 통과하게 둔다.
+ */
+async function atToday(today, body) {
+	const Real = Date;
+	const offset = today.getTime() - Real.now();
+	class Shifted extends Real {
+		constructor(...args) { if (args.length === 0) super(Real.now() + offset); else super(...args); }
+		static now() { return Real.now() + offset; }
+		static [Symbol.hasInstance](value) { return value instanceof Real; }
+	}
+
+	global.Date = Shifted;
+	try { return await body(); } finally { global.Date = Real; }
 }
 
 /**
@@ -612,6 +642,35 @@ async function mountGraph(stored, entries, plotHeight, properties) {
 
 	return mounted;
 }
+
+/**
+ * 접기 화살표·개수·그룹 푸터가 한 화면에 선 표 — 그룹 둘, 한 그룹은 접힌 상태(`grouped` · `tableReadme`).
+ * 그룹 기준 속성명이 보이도록 config.groupBy 를 세운다(실물에서 코어가 넣어 주는 자리).
+ */
+async function mountGroupedTable() {
+	const entries = makeEntries();
+	const mounted = await mountView(
+		{ rowLimit: 'group-top', groupSize: '1', collapsedGroups: ['완료'] },
+		{
+			data: entries,
+			properties: PROPS,
+			groupedData: [
+				{ key: text('진행중'), hasKey: () => true, entries: [entries[0], entries[1]] },
+				{ key: text('완료'), hasKey: () => true, entries: [entries[2]] },
+			],
+		}
+	);
+	mounted.view.config.groupBy = { property: 'note.status', direction: 'ASC' };
+	mounted.view.onDataUpdated();
+
+	return mounted;
+}
+
+/**
+ * `tableReadme` 의 앞 세 열 폭(마지막 열은 재지 않는다 — 화면을 채운다). 출처는 그 모드의 설명이고, 잰 소수 폭(96.56 · 73.16 · 125)을
+ * 올린 값이다 — 정수로 반올림하면 73.16 이 73 이 되어 `Status` 머리가 말줄임된다(헤드리스 글꼴 기준).
+ */
+const README_TABLE_WIDTHS = [97, 74, 125];
 
 // ── 모드별 화면 ────────────────────────────────────────────────────────────────────────
 const MODES = {
@@ -791,9 +850,33 @@ const MODES = {
 	 * "행은 지우지 않고 감춘다"를 함께 본다.
 	 */
 	async grouped() {
+		const { containerEl } = await mountGroupedTable();
+		return serialize(containerEl);
+	},
+
+	/**
+	 * README 표 그림 — `grouped` 와 같은 화면(처음 README 그림의 구도)에 열 폭과 글리프를 실물대로 채운다.
+	 *
+	 * **열 폭은 심어 준다**(`autoWidth` 와 같은 관행). 앞 세 열은 내용 맞춤이고 마지막 열이 화면을 채운다 — 심는 값은 이 화면을
+	 * 브라우저에서 뷰의 재기 규칙 그대로(`is-measuring` 을 켜고 칸 인라인 폭을 걷어 머리와 보이는 행의 `offsetWidth` 최댓값) 잰
+	 * 폭이다. 첫 열 머리는 모두 접기 단추만큼 비켜 서서 그 자리까지 폭에 든다.
+	 */
+	async tableReadme() {
+		const { containerEl, view } = await mountGroupedTable();
+		seedColumnWidths(containerEl, README_TABLE_WIDTHS);
+		view.onDataUpdated();
+
+		return serializeWithGlyphs(containerEl);
+	},
+
+	/**
+	 * 그룹 + 뷰 페이지(1.2 요구 1) — 그룹 모두 접기 단추는 머리줄 맨 왼쪽(1.2 3차에 바닥줄에서 옮김), 페이저는 바닥줄 그대로다.
+	 * 바닥줄의 페이저가 다시 8px 축을 잡는지 본다. `grouped` 는 페이저 없이 머리줄 단추만 선 화면이다(바닥줄이 없다).
+	 */
+	async groupedPaged() {
 		const entries = makeEntries();
 		const { containerEl, view } = await mountView(
-			{ rowLimit: 'group-top', groupSize: '1', collapsedGroups: ['완료'] },
+			{ rowLimit: 'pages', pageSize: '2' },
 			{
 				data: entries,
 				properties: PROPS,
@@ -803,7 +886,6 @@ const MODES = {
 				],
 			}
 		);
-		// 그룹 기준 속성명이 보이도록 config.groupBy 를 세운다(실물에서 코어가 넣어 주는 자리).
 		view.config.groupBy = { property: 'note.status', direction: 'ASC' };
 		view.onDataUpdated();
 		return serialize(containerEl);
@@ -946,6 +1028,20 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
+	/**
+	 * README 달력 그림 — `calendar` 와 같은 설정에 처음 README 그림의 표본과 오늘(`README_TODAY`)을 그대로 쓴다. 그 뒤 검사용으로
+	 * 더한 말줄임 표본 행은 빼고, 태스크 셋은 한 칸(14일)에 모은다 — 한 날짜 안의 차례(할 일 위·끝난 일 아래)가 그 칸에서 보인다.
+	 * 아이콘 자리(이전·다음, 색, 지난 미완료 태스크)는 코어 글리프로 채운다.
+	 */
+	async calendarReadme() {
+		return atToday(README_TODAY, async () => {
+			const entries = calendarEntries().filter((entry) => entry.file.basename !== '알약 말줄임 표본');
+			const { containerEl } = await mountCalendar({ showTasks: true }, undefined, { entries, ends: { done: 14, cancelled: 14 } });
+
+			return serializeWithGlyphs(containerEl);
+		});
+	},
+
 	/** 속성·색을 끈 기본 칩 — 마스터 2차 8번("기본값도 배경색이 거의 없었으면")의 기준 화면이다. */
 	async calendarPlain() {
 		const { containerEl } = await mountCalendar({}, ['file.name']);
@@ -1052,6 +1148,109 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
+	/**
+	 * README 칸반 캡처(1.2 요구 23) — 기본 화면 그대로(열 색·옵션을 켜지 않는다). 속성은 기한 하나만 보인다 — 제목 앞 체크박스와
+	 * 같은 값을 속성 줄로 한 번 더 보이면 캡처가 같은 말을 두 번 한다. 헤드리스 `setIcon` 은 빈 자리만 세우므로 `+` 에는 코어와
+	 * 같은 lucide 글리프를 채워 넣는다(색 단추는 평소 숨어 있어 빈 자리 그대로다).
+	 */
+	async kanbanReadme() {
+		const entries = kanbanEntries();
+		const properties = ['file.name', 'note.due'];
+		const mounted = await mountView({ checkboxProperty: 'note.완료' }, { data: entries, properties, groupedData: kanbanGroups(entries) }, 'bases-plus-kanban');
+		mounted.view.config.groupBy = { property: 'note.status', direction: 'ASC' };
+		mounted.view.allProperties = properties;
+		mounted.view.onDataUpdated();
+
+		const plus = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="svg-icon lucide-plus"><path d="M5 12h14"></path><path d="M12 5v14"></path></svg>';
+		return serialize(mounted.containerEl).replace(/(class="bases-plus-group-add[^"]*"[^>]*>)<svg class="svg-icon"><\/svg>/g, `$1${plus}`);
+	},
+
+	/**
+	 * 카드에서 바로 고치기(1.2 요구 12 · 확인 시트) — 위 보드는 `Editable property` 가 체크박스 속성이라 값 알약 자리에 글리프가
+	 * 서고, 아래 보드는 첫 카드의 값 알약을 눌러 새 값 칸이 선 모습과 둘째 카드의 기한 줄을 눌러 입력이 선 모습이다.
+	 * 제안 목록(코어 팝업)은 스텁이라 그려지지 않는다 — 칸의 크기와 자리만 본다.
+	 */
+	async kanbanEditing() {
+		/*
+		 * 포커스는 문서에 하나뿐이라 편집기를 둘 열면 먼저 연 것이 닫힌다(보드가 달라도 같은 문서다) — 연 **그 순간** 직렬화한다.
+		 */
+		const board = (label, html) =>
+			`<div class="lab">${label}</div><div class="block-language-base"><div class="bases-embed" style="width:880px">${html}</div></div>`;
+		const glyph = await mountKanban({ listProperty: 'note.완료', checkboxProperty: null });
+		const glyphHtml = serialize(glyph.containerEl);
+		const picking = await mountKanban({});
+		picking.containerEl.findAll('bases-plus-kb-card')[0].find('bases-plus-cal-item-pill').dispatch('click');
+		const pickingHtml = serialize(picking.containerEl);
+		const typing = await mountKanban({});
+		typing.containerEl.findAll('bases-plus-kb-card')[1].findAll('bases-plus-cal-prop-value')[0].dispatch('click');
+		const typingHtml = serialize(typing.containerEl);
+
+		return board('Editable property = 체크박스 속성 → 글리프', glyphHtml) +
+			board('값 알약을 누름 → 알약 자리에 새 값 칸(목록은 코어 제안 창이라 여기 안 그려진다)', pickingHtml) +
+			board('속성 줄(기한)을 누름 → 그 자리 입력', typingHtml);
+	},
+
+	/**
+	 * 끌리는 카드 — 칠한 열(18%) 위에서 끌리는 카드(열 색 30%)가 열과 구분되는지 본다. 각 칠한 열의 첫 카드에
+	 * 끌기 표식을 직접 단다(끌기 자체는 실브라우저 검사가 본다).
+	 */
+	async kanbanDragging() {
+		const { containerEl } = await mountKanban({ columnColors: { 진행중: 1, 대기: 8, 완료: 4 } });
+		for (const column of containerEl.findAll('bases-plus-kb-column')) {
+			const card = column.find('bases-plus-kb-card');
+			if (card && column.hasClass('is-colored')) card.addClass('is-being-dragged');
+		}
+		return serialize(containerEl);
+	},
+
+	/** 카드 높이 세 갈래 — 같은 보드(열 색 셋)를 좁게 · 보통(기본) · 넓게로 나란히 세운다. */
+	async kanbanHeights() {
+		const parts = [];
+		for (const [height, label] of [['compact', 'Compact'], ['medium', 'Medium (default)'], ['large', 'Large']]) {
+			const { containerEl } = await mountKanban({ cardHeight: height, columnColors: { 진행중: 1, 대기: 8, 완료: 4 } });
+			parts.push(`<div class="lab">Card height — ${label}</div><div class="block-language-base"><div class="bases-embed" style="width:960px">${serialize(containerEl)}</div></div>`);
+		}
+		return parts.join('');
+	},
+
+	/**
+	 * 칸반 색과 카드 여유 — 같은 조건으로 전후를 견준다. 위: 열 색만(파랑·노랑·보라, 하나는 안 칠함).
+	 * 아래: 같은 열 색에 1.2 까지의 카드 색(`Color by` = status)을 켠 base — 1.2.x 부터는 칸반이 그 저장값을 읽지 않는다.
+	 */
+	async kanbanLook() {
+		const board = (label, html) =>
+			`<div class="lab">${label}</div><div class="block-language-base"><div class="bases-embed" style="width:960px">${html}</div></div>`;
+		const columnColors = { 진행중: 1, 대기: 8, 완료: 4 };
+		const plain = await mountKanban({ columnColors });
+		const plainHtml = serialize(plain.containerEl);
+		const byStatus = await mountKanban({ columnColors, colorBy: 'note.status' });
+
+		return board('열 색 — 파랑 · 노랑 · 보라 · 안 칠함', plainHtml) +
+			board('같은 열 색 + 저장된 Color by(status)', serialize(byStatus.containerEl));
+	},
+
+	/**
+	 * 열 색(1.2 요구 15·20) — 진행중·완료에 색을 정하고 대기의 색 줄을 펼친 보드. 열 배경의 옅은 칠과 색 줄의 모습,
+	 * 그리고 색 단추가 머리에 손을 올렸을 때만 드러나는지(--sim 으로 호버를 켠다)를 본다.
+	 */
+	async kanbanColors() {
+		const { containerEl } = await mountKanban({ columnColors: { 진행중: 2, 완료: 3 } });
+		const columns = containerEl.findAll('bases-plus-kb-column');
+		columns[1].find('bases-plus-kb-palette').dispatch('click');
+		return serialize(containerEl);
+	},
+
+	/** 제목 줄내림 세 갈래(1.2 요구 18) — 같은 보드를 한 줄 · 두 줄(기본) · 전부로 나란히 세운다. */
+	async kanbanTitles() {
+		const parts = [];
+		for (const [lines, label] of [['one', 'One line'], ['two', 'Two lines (default)'], ['all', 'Full title']]) {
+			const { containerEl } = await mountKanban({ titleLines: lines });
+			// 임베드 껍데기에 담아 높이를 내용대로 둔다 — 한 무대에 뷰 셋을 세우면 코어 `.bases-view` 의 flex-grow 가 셋을 눌러 접는다.
+			parts.push(`<div class="lab">Title lines — ${label}</div><div class="block-language-base"><div class="bases-embed" style="width:880px">${serialize(containerEl)}</div></div>`);
+		}
+		return parts.join('');
+	},
+
 	/** 잠긴 화면 — 수식 그룹에 옵션을 안 정했다. 카드가 잠기고 `+` 가 없고 안내 띠가 이유를 말한다(D3). */
 	async kanbanLocked() {
 		const { containerEl } = await mountKanban({}, { property: 'formula.구분', direction: 'ASC' });
@@ -1120,6 +1319,16 @@ const MODES = {
 	/** 같은 표본을 가로로 민 상태 — 여백 열이 비면 그 틈으로 연관 행 자기 트랙이 비친다(캡처의 세로선). */
 	async timelineOutlinksGridScrolled() {
 		const { containerEl } = await mountOutlinks(outlinksGridOptions({ scrollLeft: 900 }));
+		return serialize(containerEl);
+	},
+
+	/**
+	 * 1.2 — 연관 행을 보통 행처럼(시트 192행). 기본 색(팔레트 5)을 고른 화면이다. 연관 막대가 그 색을 따르는지
+	 * (`outlinks.barBg` — 고치기 전에는 연관 규칙의 명시도가 이겨 강조색으로 남았다), 막대 글자와 왼쪽 칸 값이
+	 * 서는지 `--probe` 로 잰다.
+	 */
+	async timelineOutlinksTinted() {
+		const { containerEl } = await mountOutlinks({ stored: { defaultColor: 5 } });
 		return serialize(containerEl);
 	},
 
@@ -1477,12 +1686,12 @@ const MODES = {
 	},
 
 	/**
-	 * 노트 임베드 — 높이가 auto 라 백분율이 풀리고 플롯의 `min-height`(180px)가 그 자리를 대신한다(A3).
+	 * 노트 임베드 — 높이가 auto 라 백분율이 풀리고 플롯이 기본 크기(`flex-basis` 500px, 1.2 요구 39)로 선다(A3).
 	 * 임베드는 `overflow: hidden` 이라 우리가 만든 높이가 잘리면 그대로 사라진다.
 	 */
 	async graphEmbed() {
-		// 임베드에서는 플롯이 `min-height` 180px 로 선다 — 무대와 다른 상자라 그 값으로 심는다.
-		const { containerEl } = await mountGraph({}, graphEntries(6), 180);
+		// 임베드에서는 플롯이 기본 500px 로 선다 — 무대와 다른 상자라 그 값으로 심는다(1.1 까지는 하한 180px).
+		const { containerEl } = await mountGraph({}, graphEntries(6), 500);
 		return `<div class="lab">OURS 임베드</div><div class="block-language-base bases-embed">${serialize(containerEl)}</div>`;
 	},
 
@@ -1578,7 +1787,7 @@ function buildPage(bodyHtml, opts) {
 <link rel="stylesheet" href="${path.relative(OUT_DIR, OUR_CSS)}">
 <style>
   html, body { margin: 0; height: 100%; }
-  .stage { width: ${opts.width}; height: ${opts.mode.startsWith('calendar') || opts.mode.startsWith('timelineOutlinksGrid') ? 'auto' : '260px'}; display: flex; flex-direction: column; border: 1px solid #888; }
+  .stage { width: ${opts.width}; height: ${opts.mode.startsWith('calendar') || opts.mode.startsWith('timelineOutlinksGrid') || opts.mode === 'graphEmbed' || opts.mode.startsWith('kanban') ? 'auto' : '260px'}; display: flex; flex-direction: column; border: 1px solid #888; }
   /* 한 페이지에 성격이 다른 무대를 둘 세울 때 — 달력은 내용만큼 자라야 칸이 안 잘린다. */
   .stage.mod-auto { height: auto; }
   .lab { font: 12px system-ui; padding: 4px 8px; color: #666; }
@@ -1931,23 +2140,25 @@ const PROBE_SCRIPT = `
   result.footer = footerEl
     ? css('.bases-plus-footer', ['position', 'bottom', 'z-index', 'height', 'background-color', 'box-shadow'])
     : null;
-  const pagerButton = document.querySelector('.bases-plus-pager-button');
+  // 그룹 모두 접기 단추도 같은 아이콘 버튼 모양이지만 머리줄에 산다(1.2 3차) — 페이저 측정에서 뺀다.
+  const PAGER_BUTTON = '.bases-plus-pager-button:not(.bases-plus-head-collapse)';
+  const pagerButton = document.querySelector(PAGER_BUTTON);
   if (pagerButton) {
     result.pager = {
-      button: css('.bases-plus-pager-button', ['padding', 'border-radius', 'height', 'background-color', 'box-shadow', 'color']),
+      button: css(PAGER_BUTTON, ['padding', 'border-radius', 'height', 'background-color', 'box-shadow', 'color']),
       disabledColor: (function () {
-        const off = document.querySelector('.bases-plus-pager-button:disabled');
+        const off = document.querySelector(PAGER_BUTTON + ':disabled');
         return off ? getComputedStyle(off).color : null;
       })(),
       // 아이콘 버튼의 안쪽 여백이 6px 이라 상자는 2px 에서 시작하고 글리프가 8px 축에 선다.
-      glyphLeft: axisOf('.bases-plus-pager-button svg') ?? axisOf('.bases-plus-pager-button'),
-      buttonLeft: axisOf('.bases-plus-pager-button'),
-      boxes: Array.from(document.querySelectorAll('.bases-plus-pager-button')).map((e) => {
+      glyphLeft: axisOf(PAGER_BUTTON + ' svg') ?? axisOf(PAGER_BUTTON),
+      buttonLeft: axisOf(PAGER_BUTTON),
+      boxes: Array.from(document.querySelectorAll(PAGER_BUTTON)).map((e) => {
         const r = e.getBoundingClientRect();
         return [Math.round(r.width), Math.round(r.height)];
       }),
       pageText: (document.querySelector('.bases-plus-pager-page') || {}).textContent,
-      disabled: Array.from(document.querySelectorAll('.bases-plus-pager-button')).map((e) => e.disabled),
+      disabled: Array.from(document.querySelectorAll(PAGER_BUTTON)).map((e) => e.disabled),
       pageColor: css('.bases-plus-pager-page', ['color', 'font-size']),
     };
   }
@@ -2304,6 +2515,18 @@ const PROBE_SCRIPT = `
             return bar && bar.getBoundingClientRect().width > 0;
           }).length,
           ids: linkedEls.map((el) => el.getAttribute('data-linked-id')),
+          // 1.2 — 연관 막대의 색·글자와 왼쪽 칸 값(시트 192행). 부모 막대와 나란히 찍어 색을 대조한다.
+          barBg: (function () {
+            const linkedBar = linkedEls.map((el) => el.querySelector('.bases-plus-tl-bar')).find((bar) => bar && bar.getBoundingClientRect().width > 0);
+            const parentBar = document.querySelector('.bases-plus-tl-row:not(.is-linked) .bases-plus-tl-bar');
+            const read = (bar) => (bar ? { bg: getComputedStyle(bar).backgroundColor, shadow: getComputedStyle(bar).boxShadow } : null);
+            return { linked: read(linkedBar), parent: read(parentBar) };
+          })(),
+          barLabels: linkedEls.map((el) => {
+            const label = el.querySelector('.bases-plus-tl-bar-label');
+            return label && label.getBoundingClientRect().width > 0 ? label.textContent : null;
+          }),
+          cellTexts: linkedEls.map((el) => Array.from(el.querySelectorAll('.bases-plus-tl-label > .bases-plus-cell')).map((cell) => cell.textContent.trim() || (cell.querySelector('input') ? '[' + cell.querySelector('input').type + ':' + cell.querySelector('input').value + ']' : ''))),
           padStart: linkedEls.length ? getComputedStyle(linkedEls[0].querySelector('.bases-plus-cell')).paddingInlineStart : null,
           parentPadStart: parentEl ? getComputedStyle(parentEl.parentElement).paddingInlineStart : null,
         };
@@ -3420,6 +3643,63 @@ function esc(value) {
 	return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
+/*
+ * 코어 글리프 — 스텁 `setIcon` 은 이름만 남겨 아이콘 자리가 빈 svg 다(아래 serialize). 남에게 보이는 그림(README)은
+ * 코어가 실제로 심는 글리프가 있어야 해서, 설치본에서 뽑은 `.assets/app.js` 의 아이콘 자료를 코어 getIcon 과 같은 규칙으로
+ * 읽어 svg 를 짓는다(1.15.0 app.js 오프셋 — 이름 판정 1159050, 루시드 도형 풀기 1138519, svg 속성 1138197). `lucide-` 이름은
+ * 루시드 자료에서, 그 밖은 코어 자체 아이콘(`right-triangle` 등)에서 찾는다. 글리프는 리포에 싣지 않는다 — 자산은 공개하지 않는다.
+ */
+const SVG_ATTRS = 'xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
+let appSource = null;
+/** serialize 가 빈 아이콘 자리를 채울 때 부른다 — `serializeWithGlyphs` 동안만 선다. */
+let glyphFor = null;
+
+function coreGlyph(name) {
+	if (appSource === null) appSource = fs.readFileSync(path.join(ASSETS_DIR, 'app.js'), 'utf8');
+	const quoted = (id) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+	if (!name.startsWith('lucide-')) {
+		const own = appSource.match(new RegExp(`"${quoted(name)}":'([^']*)'`));
+		if (own) return `<svg ${SVG_ATTRS} class="svg-icon ${name}">${own[1]}</svg>`;
+	}
+
+	const id = name.replace(/^lucide-/, '');
+	const at = appSource.search(new RegExp(`(?:"${quoted(id)}"|[,{]${quoted(id)}):\\[\\[`));
+	if (at === -1) return null;
+
+	// 도형 배열의 끝 — 경로 글자 안의 괄호는 건너뛴다.
+	const open = appSource.indexOf('[[', at);
+	let depth = 0;
+	let close = open;
+	for (; close < appSource.length; close++) {
+		const c = appSource[close];
+		if (c === '"') close = appSource.indexOf('"', close + 1);
+		else if (c === '[') depth++;
+		else if (c === ']' && --depth === 0) break;
+	}
+	// 압축된 리터럴(`!0`, `.5`)을 JSON 으로 고쳐 읽는다.
+	const shapes = JSON.parse(appSource.slice(open, close + 1).replace(/!0/g, '1').replace(/!1/g, '0').replace(/([[,])(-?)\.(\d)/g, '$1$20.$3'));
+	const shape = (s) => {
+		switch (s[0]) {
+			case 0: return `<line x1="${s[1]}" y1="${s[2]}" x2="${s[3]}" y2="${s[4]}"></line>`;
+			case 1: return `<circle cx="${s[1]}" cy="${s[2]}" r="${s[3]}"${s[4] ? ' fill="currentColor"' : ''}></circle>`;
+			case 2: return `<polyline points="${s[1]}"></polyline>`;
+			case 3: return `<polygon points="${s[1]}"></polygon>`;
+			case 4: return `<ellipse cx="${s[1]}" cy="${s[2]}" rx="${s[3]}" ry="${s[4]}"></ellipse>`;
+			case 5: return `<rect x="${s[1]}" y="${s[2]}" width="${s[3]}" height="${s[4]}"${s[5] ? ` rx="${s[5]}"` : ''}${s[6] ? ` ry="${s[6]}"` : ''}${s[7] ? ` transform="${s[7]}"` : ''}></rect>`;
+			default: return `<path d="${s[1]}"${s[2] ? ' fill="currentColor"' : ''}></path>`;
+		}
+	};
+
+	return `<svg ${SVG_ATTRS} class="svg-icon lucide-${id}">${shapes.map(shape).join('')}</svg>`;
+}
+
+/** 아이콘 자리에 코어 글리프를 채워 직렬화한다 — README 그림 장면이 쓴다. */
+function serializeWithGlyphs(el) {
+	glyphFor = coreGlyph;
+	try { return serialize(el); } finally { glyphFor = null; }
+}
+
 /** setCssStyles 로 들어간 인라인 스타일(열 폭 등)까지 실어야 실물과 같아진다. */
 function serialize(el) {
 	const cls = Array.from(el.classes).join(' ');
@@ -3444,7 +3724,7 @@ function serialize(el) {
 			? esc(el.text)
 			: el.children.length
 				? el.children.map(serialize).join('')
-				: el.iconName ? '<svg class="svg-icon"></svg>' : '';
+				: el.iconName ? (glyphFor && glyphFor(el.iconName)) || '<svg class="svg-icon"></svg>' : '';
 	const value = el.tag === 'input' && el.value ? ` value="${esc(el.value)}"` : '';
 	// disabled 는 프로퍼티로만 세워진다(실물 button 은 속성으로 되비춘다) — 여기서 그 반영을 대신한다.
 	const disabled = el.tag === 'button' && el.disabled ? ' disabled' : '';
@@ -3540,7 +3820,7 @@ async function main() {
 
 	if (flag('shot')) {
 		const shotPath = path.resolve(OUT_DIR, flagValue('shot', `${mode}.png`));
-		const height = { autoWidth: 240, autoWidthSingle: 200, chipsEditing: 240, groupMove: 300, chips: 240, compare: 330, modal: 620, modalNotice: 620, modalLayers: 620, embed: 380, paged: 220, ordering: 200, grouped: 240, valueOrder: 320, timeline: 260, timelineWide: 260, timelineScrolled: 260, timelineScrolledGroup: 340, timelineOrdering: 260, timelineFill: 260, timelineWeek: 260, timelineGroupOrder: 340, timelineRegression: 900, timelineWeekWide: 260, timelineOutlinks: 320, timelineOutlinksEmbed: 340, timelineOutlinksEmbedCollapsed: 260, timelineColorModal: 440, timelineColor: 260, timelineDefault: 260, timelineDefaultPicked: 260, colorPair: 1000, timelineGrouped: 340, calendar: 700, calendarStates: 760, calendarExpanded: 740, calendarWeek: 340, calendarEmbed: 340, calendarPicker: 380, calendarPlain: 700, kanban: 560, kanbanLocked: 560, kanbanEmbed: 560, calendarProgress: 700, calendarTasksOnly: 700, progressPair: 1000, graph: 300, graphDense: 300, graphSeries: 320, graphRangeZero: 300, graphRangeData: 300, graphRangeManual: 320, graphSized: 240, graphEmpty: 120, graphEmbed: 300, graphLegendOff: 300, graphWindow: 300 }[mode] || 240;
+		const height = { autoWidth: 240, autoWidthSingle: 200, chipsEditing: 240, groupMove: 300, chips: 240, compare: 330, modal: 620, modalNotice: 620, modalLayers: 620, embed: 380, paged: 220, ordering: 200, grouped: 240, groupedPaged: 240, tableReadme: 240, valueOrder: 320, timeline: 260, timelineWide: 260, timelineScrolled: 260, timelineScrolledGroup: 340, timelineOrdering: 260, timelineFill: 260, timelineWeek: 260, timelineGroupOrder: 340, timelineRegression: 900, timelineWeekWide: 260, timelineOutlinks: 320, timelineOutlinksEmbed: 340, timelineOutlinksEmbedCollapsed: 260, timelineColorModal: 440, timelineColor: 260, timelineDefault: 260, timelineDefaultPicked: 260, colorPair: 1000, timelineGrouped: 340, calendar: 700, calendarReadme: 700, calendarStates: 760, calendarExpanded: 740, calendarWeek: 340, calendarEmbed: 340, calendarPicker: 380, calendarPlain: 700, kanban: 560, kanbanLocked: 560, kanbanEmbed: 560, kanbanTitles: 1000, kanbanColors: 560, kanbanLook: 760, kanbanHeights: 1180, kanbanDragging: 560, kanbanEditing: 1060, kanbanReadme: 262, calendarProgress: 700, calendarTasksOnly: 700, progressPair: 1000, graph: 300, graphDense: 300, graphSeries: 320, graphRangeZero: 300, graphRangeData: 300, graphRangeManual: 320, graphSized: 240, graphEmpty: 120, graphEmbed: 620, graphLegendOff: 300, graphWindow: 300 }[mode] || 240;
 		runChrome([`--window-size=${parseInt(flagValue('width', '900px'), 10) + 20},${height}`, `--screenshot=${shotPath}`, `file://${pagePath}`]);
 		console.log('스크린샷:', shotPath);
 	}

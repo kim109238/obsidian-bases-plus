@@ -230,13 +230,19 @@ export function weekBandsOf(range: AxisRange): WeekBands {
  * @param fillUnits 화면이 요구하는 최소 눈금 수. **축이 화면보다 짧으면 오른쪽에 격자도 행 선도 없는 빈 띠가
  *   남는다** — 임베드에서는 폭이 좁아 안 보이고 base 를 직접 열었을 때만 드러난다(마스터 1차 요청 3번).
  *   데이터가 요구하는 길이와 화면이 요구하는 길이 중 긴 쪽을 쓴다.
+ * @param tailUnits 데이터 끝(과 오늘) **뒤에 더 둘** 눈금 수(1.2 요구 33 — "한페이지 정도 스크롤을 더"). 끝 근처 막대의
+ *   긴 글자가 축 끝에서 잘리지 않고 밀어 볼 자리가 생긴다. 끝에 닿을 때마다 뷰가 이 값을 늘린다(무한 스크롤).
+ * @param headUnits 데이터 시작(과 오늘) **앞에 더 둘** 눈금 수(1.2 2차 확인 — "날짜 트랙은 왼쪽으로도 무한으로"). 뒤쪽과 같은
+ *   규칙이라 원점이 그만큼 앞으로 간다 — 원점이 옮겨진 화면은 뷰가 보던 자리로 되돌려 둔다(`keepViewOnOriginShift`).
  */
 export function buildRange(
 	dates: Date[],
 	level: ZoomLevel,
 	weekStart: number,
 	today: Date,
-	fillUnits = 0
+	fillUnits = 0,
+	tailUnits = 0,
+	headUnits = 0
 ): AxisRange {
 	let min = atMidnight(today);
 	let max = atMidnight(today);
@@ -247,7 +253,7 @@ export function buildRange(
 		if (at > max) max = at;
 	}
 
-	const origin = addUnits(min, level.unit, -RANGE_PADDING, weekStart);
+	const origin = addUnits(min, level.unit, -(RANGE_PADDING + Math.max(0, Math.ceil(headUnits))), weekStart);
 	const tail = addUnits(max, level.unit, RANGE_PADDING + 1, weekStart);
 	const span = Math.ceil(unitOffset(origin, tail, level.unit));
 
@@ -255,7 +261,7 @@ export function buildRange(
 		origin,
 		unit: level.unit,
 		width: level.width,
-		unitCount: Math.max(MIN_UNIT_COUNT, span, Math.ceil(fillUnits)),
+		unitCount: Math.max(MIN_UNIT_COUNT, span + Math.max(0, Math.ceil(tailUnits)), Math.ceil(fillUnits)),
 		weekStart,
 	};
 }
