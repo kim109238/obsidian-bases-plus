@@ -1,31 +1,4 @@
 'use strict';
-/**
- * 화면 실물 검증 — 우리 뷰가 **실제로 만든 DOM** 을 옵시디언 app.css 위에 얹어 렌더한다.
- *
- * 단위 테스트(run.cjs)가 전건 통과해도 눈으로만 잡히는 결함이 있다. 실제로 이 도구로 잡은 것들:
- * 헤더와 본문 열이 344 대 353 으로 어긋남(flex-basis 0 항목의 padding) · 호버 변수가 transparent 라
- * 반응이 안 보임 · 마지막 열 손잡이가 1px 튀어나와 가로 스크롤이 생김.
- *
- * 준비(한 번):
- *   node plugin/test/preview/extract-app-assets.cjs      # 옵시디언 app.css 를 .assets/ 로 (리포에 안 들어감)
- *   npm run build                                        # main.js 가 있어야 한다
- *
- * 사용:
- *   node plugin/test/preview/render.cjs <모드> [옵션]
- *     모드   table(기본) · sized · sizedGap · grouped · paged · ordering · valueOrder · editing · embed · modal · compare
- *     옵션   --dark  --width=900px  --sim(호버·포커스 강제)  --shot[=파일]  --probe  --measure  --lang=ko
- *
- * 캡처(--shot)는 `chrome-headless-shell` 빌드로만 된다 — 풀 Chrome for Testing 은 라스터화에서 멈춘다.
- *
- *   예) node plugin/test/preview/render.cjs compare --shot
- *       node plugin/test/preview/render.cjs table --probe        # computed 값 JSON 을 stdout 으로
- *       node plugin/test/preview/render.cjs table --measure      # 열 폭 실측 JSON (표-6 원인 확정·회귀 감시)
- *
- * 산출물은 `out/` 에 쌓이고 리포에 들어가지 않는다.
- *
- * 크로미움은 Playwright 캐시에서 찾는다(`~/Library/Caches/ms-playwright/chromium-*`).
- * 없으면 CHROME 환경변수로 실행 파일 경로를 준다.
- */
 const Module = require('module');
 const cp = require('child_process');
 const fs = require('fs');
@@ -48,12 +21,8 @@ Module._load = function (request, parent, isMain) {
 
 const { FakeEl, Modal, Menu } = stub;
 global.document = { addEventListener() {}, removeEventListener() {} };
-// 실물에 늘 있는 전역 — 타이머를 `window.setTimeout` 으로 부르는 경로가 여기서도 살아야 한다(run.cjs 와 같은 자리).
-// `window.document` 도 둔다 — 플러그인 onload 가 `window.document` 에 리스너를 건다(파일 메뉴 감시 · lint 수정 7f2b631 이 `document` 를
-// `window.document` 로 바꿨다). 없으면 모든 모드가 onload 에서 멈춘다.
 global.window = { setTimeout, clearTimeout, setInterval, clearInterval, document: global.document };
 
-// ── 값 스텁 — 실물 Value 처럼 renderTo 로 그리고 static type 이 값 타입이 된다 ────────────────
 class StubValue {
 	constructor(render) { this.render = render; }
 	renderTo(el) { this.render(el); }
@@ -68,25 +37,20 @@ class FileValue extends StubValue {}
 FileValue.type = 'File';
 class ListValue extends StubValue {}
 ListValue.type = 'List';
-/** 빈 값 — 실물 NullValue 는 static type 이 "Null" 이고 toString() 이 문자열 "null" 이다. */
 class NullValue extends StubValue {}
 NullValue.type = 'Null';
 class BooleanValue extends StubValue {}
 BooleanValue.type = 'Boolean';
 
-// 실물 Value 는 전부 toString() 을 갖는다 — 편집기가 화면 글자가 아니라 값에서 현재 값을 읽으므로 스텁도 같아야 한다.
 const text = (t) => Object.assign(new StringValue((el) => el.setText(t)), { toString: () => t });
 const num = (n) => Object.assign(new NumberValue((el) => el.setText(String(n))), { toString: () => String(n) });
-/** 네이티브 DateValue.renderTo 산출물과 같다 — 비활성 date 입력. */
 const date = (v) => Object.assign(
 	new DateValue((el) => el.createEl('input', {
 		cls: 'metadata-input metadata-input-text mod-date',
 		attr: { type: 'date', value: v, step: 'any', disabled: true },
 	})),
-	// 타임라인은 화면 글자가 아니라 값에서 날짜를 읽는다 — 실물 DateValue 도 toString() 을 갖는다.
 	{ toString: () => v }
 );
-/** 실물 ListValue 처럼 항목을 하나씩 내주고(length·get, 둘 다 공개 API) toString() 은 ", " 로 잇는다. */
 const list = (items) =>
 	Object.assign(
 		new ListValue((el) => {
@@ -99,7 +63,6 @@ const list = (items) =>
 		{ toString: () => items.join(', '), length: () => items.length, get: (i) => items[i] }
 	);
 const empty = () => Object.assign(new NullValue(() => {}), { toString: () => 'null' });
-/** 실물 BooleanValue 처럼 체크박스 입력으로 그린다. */
 const bool = (on) => Object.assign(
   new BooleanValue((el) => el.createEl('input', { cls: 'metadata-input-checkbox', attr: { type: 'checkbox', checked: on, disabled: true } })),
   { toString: () => String(on) }
@@ -116,17 +79,12 @@ const ROWS = [
 	['Note B', '대기2', '2026-08-21', 10],
 	['Note C with a deliberately long title', '완료', '2026-09-01', 100],
 ];
-/** 타임라인용 시작·종료. 세 번째는 **점 항목**(시작만)이라 다이아몬드 경로까지 한 화면에서 본다. */
 const SPANS = [
 	['2026-08-04', '2026-08-09'],
 	['2026-08-07', '2026-08-08'],
 	['2026-08-12', null],
 ];
 
-/**
- * 열마다 "브라우저가 재면 나올 폭"을 심는다. 우리 코드는 재는 동안의 **셀 상자**를 보므로 헤더 칸과
- * 본문 칸에 같은 값을 넣는다. 레이아웃이 없는 Node 에서 폭 계산 경로를 태우는 유일한 방법이다.
- */
 function seedColumnWidths(containerEl, widths) {
 	const heads = containerEl.findAll('bases-plus-th');
 	widths.forEach((width, i) => {
@@ -141,7 +99,6 @@ function seedColumnWidths(containerEl, widths) {
 	}
 }
 
-/** @param count 목업 행 3개를 되풀이해 늘린다 — 페이징은 행이 여러 페이지로 나뉘어야 보인다. */
 function makeEntries(count) {
 	const rows = count
 		? Array.from({ length: count }, (_, i) => {
@@ -161,7 +118,6 @@ function makeEntries(count) {
 			'note.due': date(due),
 			'note.priority': num(priority),
 			'note.tags': list(['아주 긴 알약 내용이라 칸을 넘긴다', '검수 대기']),
-			// 넘치지 않는 알약 칸 — 표-7 은 넘칠 때·안 넘칠 때 둘 다 봐야 한다(스크롤이 생겨야 밀린다).
 			'note.짧은태그': list(['검수']),
 			'note.빈날짜': empty(),
 			'note.완료': bool(true),
@@ -180,22 +136,18 @@ function makeConfig(stored) {
 	};
 }
 
-/** 실물 순서대로 뷰를 세운다 — 팩토리 → config → allProperties·data → onDataUpdated (app.js 2500709·2502560). */
 async function mountView(stored, data, viewType, vault) {
 	const exported = require(BUNDLE);
 	const PluginClass = exported.default || exported;
 	const app = {
 		renderContext: {},
 		vault: {
-			// 모드가 vault.propertiesInDocument 를 주면 그 값으로 — 속성 편집 안내 띠를 세우는 경로다.
 			getConfig: (k) => (k === 'propertiesInDocument' ? (vault && vault.propertiesInDocument) || 'visible' : undefined),
 			getFileByPath: (path) => (vault ? vault.files[path] || null : null),
-			// 달력의 태스크 수집이 읽는 자리(d.ts 공개). 모드가 넘긴 본문을 그대로 돌려준다.
 			cachedRead: async (file) => (vault && vault.contents ? vault.contents[file.path] || '' : ''),
 			on: () => ({}),
 			offref: () => {},
 		},
-		// 실물과 같은 계약 — 못 찾으면 null 이 아니라 { widget: 'text' } 다(app.js getPropertyInfo).
 		metadataTypeManager: {
 			getPropertyInfo: (key) => ({
 				name: key,
@@ -203,9 +155,7 @@ async function mountView(stored, data, viewType, vault) {
 			}),
 		},
 		fileManager: { async processFrontMatter() {}, async renameFile() {} },
-		// 연관 파일이 쓰는 공개 표면. 볼트가 없으므로 모드가 넘긴 최소 링크 그래프를 쓴다.
 		metadataCache: {
-			// 링크 그래프도 볼트가 들고 온다 — 연관 파일 모드(1.1 타임라인-1)가 이 자리를 읽는다.
 			resolvedLinks: (vault && vault.links) || {},
 			getFileCache: (file) => (vault ? vault.caches[file?.path] || null : null),
 			getFirstLinkpathDest: (link) => (vault ? vault.files['notes/' + link + '.md'] || vault.files[link] || null : null),
@@ -233,14 +183,6 @@ async function mountView(stored, data, viewType, vault) {
 	return { containerEl, view };
 }
 
-/**
- * 타임라인 — 두 판이 한 줄로 묶이는지, 축 최하층 바닥과 열 이름 줄 바닥이 같은 y 인지,
- * 이름이 보이는 구간 왼쪽 + 8px 에 서는지를 **computed 값으로** 본다(명세 J1).
- */
-/**
- * 칸반 표본 — 열 셋(진행중·대기·완료)에 카드가 흩어져 있고, 하나는 **빈 열**이라 60px 자리가 남는지
- * 보인다. 카드 내용은 달력 칩과 같은 모듈이라 제목·체크박스·값 알약·속성 두 줄이 그대로 온다.
- */
 function kanbanEntries() {
 	const rows = [
 		['표 열 폭이 화면마다 어긋나는 것 고치기', '진행중', '2026-09-05', true],
@@ -264,7 +206,6 @@ function kanbanEntries() {
 
 const KANBAN_PROPS = ['file.name', 'note.due', 'note.완료'];
 
-/** 그룹 하나 = 열 하나. 빈 열은 결과에 없어도 **세션 기억**으로 남지만, 표본에서는 데이터로 만든다. */
 function kanbanGroups(entries) {
 	const of = (status) => entries.filter((entry) => String(entry.getValue('note.status')) === status);
 
@@ -294,10 +235,6 @@ async function mountKanban(stored, groupBy) {
 const TIMELINE_PROPS = ['file.name', 'note.status', 'note.시작', 'note.종료'];
 const TIMELINE_STORED = { startDate: 'note.시작', endDate: 'note.종료' };
 
-/**
- * 연관 파일 화면(1.1 타임라인-1). 부모 `Note A` 가 쿼리 밖 파일 둘과 **쿼리 안 파일 하나**를 가리킨다 —
- * 중복 허용이 화면에 드러나야 하고, 하나는 날짜가 없어 트랙이 비는 경우까지 한 장에 담긴다.
- */
 async function mountOutlinks(options) {
 	const opts = options || {};
 	const entries = makeEntries();
@@ -309,7 +246,6 @@ async function mountOutlinks(options) {
 		},
 		caches: {
 			'notes/코워크 이관 문서.md': { frontmatter: { 시작: '2026-08-05', 종료: '2026-08-08' } },
-			// 날짜가 없다 — 트랙은 비고 왼쪽 이름은 그대로 남는다(F3).
 			'notes/측정 기준 정리.md': { frontmatter: {} },
 			'notes/Note B.md': { frontmatter: { 시작: '2026-08-12', 종료: '2026-08-14' } },
 		},
@@ -317,13 +253,11 @@ async function mountOutlinks(options) {
 			'notes/Note A.md': {
 				'notes/코워크 이관 문서.md': 1,
 				'notes/측정 기준 정리.md': 1,
-				// 쿼리 행으로 이미 있는 파일 — 중복 허용이라 연관으로 또 나온다.
 				'notes/Note B.md': 1,
 			},
 		},
 	};
 
-	// 둘째 부모 — 그룹이 갈린 표본에서 **다른 그룹의 부모**도 펼쳐 두 자리 모두 격자를 잰다.
 	if (opts.secondParent) vault.links['notes/Note C with a deliberately long title.md'] = { 'notes/Note B.md': 1 };
 
 	const mounted = await mountView(
@@ -338,7 +272,6 @@ async function mountOutlinks(options) {
 		mounted.view.onDataUpdated();
 	}
 
-	// 열 폭은 브라우저가 재야 나온다 — 실물처럼 잰 값을 심고 다시 그린다(`autoWidth` 와 같은 관행).
 	if (opts.widths) {
 		seedColumnWidths(mounted.containerEl, opts.widths);
 		mounted.view.onDataUpdated();
@@ -361,10 +294,6 @@ async function mountOutlinks(options) {
 	return mounted;
 }
 
-/**
- * 마스터 1.1 확인 발견 2 의 조건 — 그룹 · **행 수동 순서** · 속성 열 넷 · 가로 스크롤.
- * 연관 행이 윗줄과 같은 격자(여백 열·칸 경계·트랙 시작)에 서는지를 `outlinkGrid` probe 가 잰다.
- */
 function outlinksGridOptions(extra) {
 	return Object.assign({
 		stored: { manualOrderEnabled: true, timelineLabelWidth: 520 },
@@ -379,7 +308,6 @@ function outlinksGridOptions(extra) {
 	}, extra || {});
 }
 
-/** 축이 화면보다 넓어지는 데이터. 가로 스크롤이 있어야 확정 7 ⓑ 를 잴 수 있다. */
 function wideEntries() {
 	const spans = [['2026-06-02', '2026-06-20'], ['2026-08-04', '2026-09-12'], ['2026-10-05', null]];
 
@@ -396,11 +324,6 @@ function wideEntries() {
 	});
 }
 
-/**
- * 달력 — 이번 달을 그린다. **오늘이 화면에 있어야** 틴트를 실측할 수 있어서 날짜를 이번 달 기준으로 만든다.
- * 항목은 명세가 요구하는 네 경우를 한 화면에 세운다 — 주 경계를 넘는 여러 날 · 주 안의 여러 날 ·
- * 하루짜리 · `Items per day` 를 넘겨 접히는 칸.
- */
 const CALENDAR_PROPS = ['file.name'];
 const CALENDAR_STORED = { startDate: 'note.시작', endDate: 'note.종료', itemsPerDay: '3' };
 
@@ -412,12 +335,6 @@ function calDay(day) {
 }
 
 function calendarEntries() {
-	/*
-	 * [이름, 시작일, 종료일, 상태] — 4~9 는 반드시 주 경계를 넘고, 20 일에는 다섯이 몰려 +N 이 선다.
-	 * 상태를 안 적으면 `진행중` 이다. 마지막 줄만 **일부러 긴 값**을 들려 값 알약의 말줄임을 태운다(달력-4) —
-	 * 짧은 값만 있으면 `clipped` 가 늘 false 라 말줄임이 죽어도 probe 가 못 잡는다.
-	 * 자리는 여유 있는 11 일이다. 20 일에 세우면 그 칸의 `+N` 이 달라진다.
-	 */
 	const rows = [
 		['1차 계획 완료 하기', 4, 9],
 		['기획 시나리오', 12, 13],
@@ -445,20 +362,12 @@ function calendarEntries() {
 	}));
 }
 
-/**
- * 태스크가 든 볼트 — 자체 파서 경로(메타데이터 캐시 + 본문 읽기)를 그대로 태운다.
- * @param ends 완료일·취소일(그 달의 일). README 그림은 셋 다 기한과 같은 날로 둔다(`calendarReadme`).
- */
 function calendarVault(entries, ends) {
 	const host = entries[0].file;
 	const contents = {};
 	const caches = {};
 	const { done, cancelled } = ends || { done: 16, cancelled: 17 };
 
-	/*
-	 * 완료일·취소일을 **기한과 다른 날**로 둔다(1.1 달력-1). 셋 다 같은 날이면 "상태가 칸을 정한다"는
-	 * 규칙이 화면에서 확인되지 않는다 — 규칙이 죽어도 같은 칸에 서기 때문이다.
-	 */
 	contents[host.path] = [
 		'# 업무',
 		`- [ ] 측정 기준 정리 📅 ${calDay(14)}`,
@@ -479,10 +388,8 @@ function calendarVault(entries, ends) {
 	return { files, caches, contents };
 }
 
-/** 태스크는 **선수집 후 렌더 2단**이라 한 틱 기다려야 화면에 선다(함정 C). */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 320));
 
-/** @param sample 표본을 갈아 끼울 때 — `{ entries, ends }`(README 그림). 없으면 검사용 표본 그대로다. */
 async function mountCalendar(stored, properties, sample) {
 	const entries = sample ? sample.entries : calendarEntries();
 	const vault = calendarVault(entries, sample && sample.ends);
@@ -498,16 +405,8 @@ async function mountCalendar(stored, properties, sample) {
 	return mounted;
 }
 
-/**
- * README 그림의 오늘 — 처음 README 그림을 찍은 날이다. 달력은 이번 달을 그리므로 날을 정해 두어야 다시 찍어도
- * 같은 달·같은 오늘 칸이 나오고, 바뀐 화면만 그림에서 달라진다.
- */
 const README_TODAY = new Date(2026, 7, 13, 12);
 
-/**
- * 이 블록 동안 오늘을 `today` 로 둔다. 얼리지 않고 상수만큼 민다(run.cjs `withToday` 와 같은 방식) — 경과 시간을
- * 보는 코드와 `settle` 타이머가 그대로 산다. 밀기 전에 만든 날짜도 `instanceof Date` 를 통과하게 둔다.
- */
 async function atToday(today, body) {
 	const Real = Date;
 	const offset = today.getTime() - Real.now();
@@ -521,33 +420,14 @@ async function atToday(today, body) {
 	try { return await body(); } finally { global.Date = Real; }
 }
 
-/**
- * 그래프 — 새로 그리는 것은 플롯 하나라 값도 단순하다. 시리즈 둘에 **한 자리를 비워** 선이 끊기는 구간을
- * 한 화면에 세우고, 툴팁이 걸리는 자리(HTML 점)를 실제 DOM 으로 확인한다.
- */
-// 시리즈는 **표시 속성 목록**이 정한다(툴바 Properties) — x 와 숫자가 아닌 속성은 스스로 빠진다.
 const GRAPH_PROPS = ['file.name', 'note.날짜', 'note.매출', 'note.방문자'];
 const GRAPH_STORED = {
 	xProperty: 'note.날짜',
 	yUnits: ['만원', '명'],
 };
-/** 아홉 줄 — 여덟 색을 다 쓰고 아홉째가 첫째 색으로 돌아오는 자리까지 본다(C2). */
-/**
- * 팔레트를 한 바퀴 다 돌고 **한 칸 더** 가는 개수다. 2026-08-28 에 팔레트가 아홉 칸이 되면서(1.1 타임라인-4)
- * 돌려 쓰기와 파선이 열째로 밀렸다 — 아홉이면 그 자리를 화면에서 볼 수 없다.
- */
 const GRAPH_MANY_Y = ['note.y1', 'note.y2', 'note.y3', 'note.y4', 'note.y5', 'note.y6', 'note.y7', 'note.y8', 'note.y9', 'note.y10'];
-/**
- * 무대 치수 — `--probe` 로 실측한 `.bases-plus-graph-plot` 의 상자다(883 × 209 · 기본 폭 900px 기준).
- * **하네스에는 레이아웃이 없어** 뷰가 재는 값이 0 이 되므로 여기서 심어 준다 — 실물에서는
- * `ResizeObserver` 의 첫 콜백이 같은 일을 한다. 폭 옵션을 바꾸면 이 값도 다시 재야 그림이 맞는다.
- */
 const GRAPH_STAGE_PLOT_HEIGHT = 209;
 
-/**
- * 심을 폭은 `--width` 를 따라간다 — 안 그러면 좁은 폭 판정이 넓은 폭 그림을 재게 된다.
- * 무대 테두리 2px 과 뷰의 스크롤바 자리 15px(`scrollbar-gutter: stable`)을 뺀 값이 실측 상자다(900 → 883).
- */
 function graphStageWidth() {
 	const found = process.argv.find((arg) => arg.startsWith('--width='));
 	const px = found ? parseInt(found.slice('--width='.length), 10) : 900;
@@ -560,14 +440,12 @@ function graphEntries(count, seriesCount) {
 	const out = [];
 
 	for (let i = 0; i < rows; i++) {
-		// 달을 넘겨도 실제 날짜여야 한다 — 문자열로 이어 붙이면 `2026-08-32` 같은 값이 만들어져 축이 헝클어진다.
 		const at = new Date(2026, 7, 1 + i * (rows > 20 ? 1 : 4));
 		const pad = (n) => (n < 10 ? `0${n}` : String(n));
 		const name = `Note ${i + 1}`;
 		const values = {
 			'file.file': link(name),
 			'note.날짜': date(`${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}`),
-			// 한 자리를 비운다 — 기본값(선 끊기)이 화면에 남는지 보는 자리다(확정 4).
 			'note.매출': i === 2 ? empty() : num(40 + i * 13 + (i % 3) * 7),
 			'note.방문자': num(70 + ((i * 17) % 40)),
 		};
@@ -583,10 +461,6 @@ function graphEntries(count, seriesCount) {
 	return out;
 }
 
-/**
- * 좁은 값 구간(1.1 그래프-1). 값이 70~75 라 **0 을 포함하는 축에서는 선이 바닥에 붙어 평평해진다** —
- * 마스터가 "작은 범위에서 너무 차이가 커서 흐름을 볼 수 없음" 이라고 한 그 화면이다.
- */
 function graphNarrow() {
 	const values = [70, 73, 71, 75, 72, 74, 70, 73];
 
@@ -607,7 +481,6 @@ function graphNarrow() {
 	});
 }
 
-/** 범위 밖으로 나가는 값 둘 — 하나는 위, 하나는 아래다. 잘리는 쪽이 한 방향만이면 규칙이 덜 드러난다. */
 function graphNarrowOutliers() {
 	return [200, 5].map((y, i) => {
 		const at = new Date(2026, 7, 33 + i * 4);
@@ -643,10 +516,6 @@ async function mountGraph(stored, entries, plotHeight, properties) {
 	return mounted;
 }
 
-/**
- * 접기 화살표·개수·그룹 푸터가 한 화면에 선 표 — 그룹 둘, 한 그룹은 접힌 상태(`grouped` · `tableReadme`).
- * 그룹 기준 속성명이 보이도록 config.groupBy 를 세운다(실물에서 코어가 넣어 주는 자리).
- */
 async function mountGroupedTable() {
 	const entries = makeEntries();
 	const mounted = await mountView(
@@ -666,13 +535,8 @@ async function mountGroupedTable() {
 	return mounted;
 }
 
-/**
- * `tableReadme` 의 앞 세 열 폭(마지막 열은 재지 않는다 — 화면을 채운다). 출처는 그 모드의 설명이고, 잰 소수 폭(96.56 · 73.16 · 125)을
- * 올린 값이다 — 정수로 반올림하면 73.16 이 73 이 되어 `Status` 머리가 말줄임된다(헤드리스 글꼴 기준).
- */
 const README_TABLE_WIDTHS = [97, 74, 125];
 
-// ── 모드별 화면 ────────────────────────────────────────────────────────────────────────
 const MODES = {
 	async table() {
 		const entries = makeEntries();
@@ -680,10 +544,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 행 7개 · `Row limit: Pages` · `Rows per page: 3` — 표 아래 고정 바에 페이저가 선 상태(I2).
-	 * 첫 페이지라 이전 버튼이 `disabled` 다.
-	 */
 	async paged() {
 		const entries = makeEntries(7);
 		const { containerEl } = await mountView(
@@ -693,7 +553,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 페이지 번호를 누른 상태 — 입력칸이 푸터 위 선을 가리는지 본다(마스터 1차 4번). */
 	async pagerEdit() {
 		const entries = makeEntries(7);
 		const { containerEl } = await mountView(
@@ -704,10 +563,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 정렬 없음 · `Manual order` 켜짐 — 여백 열과 손잡이가 선 상태(I2).
-	 * 드롭 표시자는 실제 드래그 없이는 안 뜨므로 `--sim` 이 강제로 켠다.
-	 */
 	async ordering() {
 		const entries = makeEntries();
 		const { containerEl } = await mountView(
@@ -717,11 +572,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 전 열이 확정 폭이고 **합이 화면보다 넓은** 상태 — 가로 스크롤과 함께, 넘치는 구간에서도 행 구분선·
-	 * 테두리가 끝까지 그려지는지 본다. 표가 화면 폭에서 끝나면 오른쪽 열들 사이에 선 없는 빈 띠가 생긴다
-	 * (마스터 9차 2번).
-	 */
 	async sized() {
 		const entries = makeEntries();
 		const columnSize = { 'file.name': 400, 'note.status': 300, 'note.due': 300, 'note.priority': 200 };
@@ -729,10 +579,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 전 열이 확정 폭이고 **합이 화면보다 좁은** 상태 — 마지막 열 오른쪽에 빈 자리가 남는다(표-6 의
-	 * "마지막 컬럼이 화면에 맞춰 채워지지 않는다"). `--measure` 의 `lastColumn.gap` 이 그 자리를 잰다.
-	 */
 	async sizedGap() {
 		const entries = makeEntries();
 		const columnSize = { 'file.name': 150, 'note.status': 100, 'note.due': 120, 'note.priority': 80 };
@@ -740,11 +586,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 편집 중인 셀 — 입력칸이 셀을 꽉 채우는지, 자기 테두리·둥근 모서리·포커스 링을 갖지 않는지 본다.
-	 * 코어 `input[type='text']`(app.css:8177 계열)의 명시도가 (0,1,1)이라 한 단짜리 클래스 리셋은 지고,
-	 * 그 결과 셀 안에 둥근 입력칸이 겹쳐 보인다(마스터 6차 5·6번). computed 로만 잡히는 종류다.
-	 */
 	async editing() {
 		const entries = makeEntries();
 		const properties = PROPS.concat(['note.tags', 'note.빈날짜', 'note.완료', 'note.빈체크', 'formula.calc']);
@@ -753,7 +594,6 @@ const MODES = {
 		const click = (row, col) =>
 			rows[row].findAll('bases-plus-cell')[col].dispatch('click', { target: { closest: () => null }, button: 0 });
 
-		// 텍스트·숫자·목록·빈 날짜를 한 화면에 나란히 편집 상태로 둔다 — 형태 차이가 같이 보이게.
 		click(0, 1);
 		click(1, 3);
 		click(2, 4);
@@ -762,14 +602,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 자동 열 폭(표-6 · C2·C3) — 폭을 안 정한 표. 비마지막 열은 내용에 맞고 마지막 열이 화면을 채운다.
-	 *
-	 * **폭은 심어 준다.** 프리뷰는 Node 에서 뷰를 돌려 DOM 을 직렬화하므로 그 안에는 레이아웃이 없다
-	 * (실물에서는 `is-measuring` 이 켜진 순간 브라우저가 재 준다). 심는 값은 이 표본을 브라우저에서
-	 * 실제로 잰 고유 폭이다 — `--measure` 의 `고유폭` 열이 그 출처이고, 그래프 뷰가 플롯 높이를 심는 것과
-	 * 같은 관행이다.
-	 */
 	async autoWidth() {
 		const entries = makeEntries();
 		const { containerEl, view } = await mountView({}, { data: entries, properties: PROPS });
@@ -779,7 +611,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 열이 하나면 그 열이 화면을 꽉 채운다(C1). */
 	async autoWidthSingle() {
 		const entries = makeEntries();
 		const { containerEl, view } = await mountView({}, { data: entries, properties: ['file.name'] });
@@ -789,11 +620,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 알약 칸 두 경우를 한 화면에 — 알약이 칸을 **넘칠 때**(가로 스크롤이 생긴다)와 **안 넘칠 때**.
-	 * 표-7(태그 x 를 한 번에 지우기)의 원인이 "입력칸에 포커스가 가며 컨테이너가 스크롤돼 x 가 커서 밑에서
-	 * 사라진다" 라 두 경우를 나란히 재야 한다. probe 의 `chipFocusScroll` 이 그 스크롤을 직접 잰다.
-	 */
 	async chips() {
 		const entries = makeEntries();
 		const { containerEl } = await mountView({}, {
@@ -803,9 +629,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 알약을 그 자리에서 고치는 중(표-4). 첫 알약을 더블클릭해 입력 상태로 둔다.
-	 */
 	async chipsEditing() {
 		const entries = makeEntries();
 		const { containerEl } = await mountView({}, {
@@ -818,10 +641,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 항목을 다른 그룹으로 끌어 옮기는 중(공통-1) — 대상 헤딩이 강조된 상태.
-	 * 실제 드래그는 정적 페이지로 재현할 수 없어 그 표시만 세운다.
-	 */
 	async groupMove() {
 		const entries = makeEntries();
 		const { containerEl, view } = await mountView(
@@ -838,29 +657,17 @@ const MODES = {
 		view.config.groupBy = { property: 'note.status', direction: 'ASC' };
 		view.onDataUpdated();
 
-		// 끌고 있는 행과, 놓을 그룹.
 		containerEl.findAll('bases-plus-row')[0].addClass('is-being-dragged');
 		containerEl.findAll('bases-plus-group-heading')[1].addClass('is-drop-target');
 
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 접기 화살표·개수·그룹 푸터를 한 화면에 세운다(I2). 한 그룹은 접힌 상태로 두어 화살표 회전과
-	 * "행은 지우지 않고 감춘다"를 함께 본다.
-	 */
 	async grouped() {
 		const { containerEl } = await mountGroupedTable();
 		return serialize(containerEl);
 	},
 
-	/**
-	 * README 표 그림 — `grouped` 와 같은 화면(처음 README 그림의 구도)에 열 폭과 글리프를 실물대로 채운다.
-	 *
-	 * **열 폭은 심어 준다**(`autoWidth` 와 같은 관행). 앞 세 열은 내용 맞춤이고 마지막 열이 화면을 채운다 — 심는 값은 이 화면을
-	 * 브라우저에서 뷰의 재기 규칙 그대로(`is-measuring` 을 켜고 칸 인라인 폭을 걷어 머리와 보이는 행의 `offsetWidth` 최댓값) 잰
-	 * 폭이다. 첫 열 머리는 모두 접기 단추만큼 비켜 서서 그 자리까지 폭에 든다.
-	 */
 	async tableReadme() {
 		const { containerEl, view } = await mountGroupedTable();
 		seedColumnWidths(containerEl, README_TABLE_WIDTHS);
@@ -869,10 +676,6 @@ const MODES = {
 		return serializeWithGlyphs(containerEl);
 	},
 
-	/**
-	 * 그룹 + 뷰 페이지(1.2 요구 1) — 그룹 모두 접기 단추는 머리줄 맨 왼쪽(1.2 3차에 바닥줄에서 옮김), 페이저는 바닥줄 그대로다.
-	 * 바닥줄의 페이저가 다시 8px 축을 잡는지 본다. `grouped` 는 페이저 없이 머리줄 단추만 선 화면이다(바닥줄이 없다).
-	 */
 	async groupedPaged() {
 		const entries = makeEntries();
 		const { containerEl, view } = await mountView(
@@ -891,10 +694,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * `Group manual order` 만 켠 상태 — 여백 열은 생기되 **그룹 헤딩에만** 손잡이가 뜨는지 본다.
-	 * 두 옵션이 독립이라 한쪽만 켰을 때 다른 쪽 손잡이가 함께 사라지는지가 이 화면의 판정 대상이다.
-	 */
 	async groupOrdering() {
 		const entries = makeEntries();
 		const { containerEl, view } = await mountView(
@@ -913,7 +712,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 목록값 순서 대화상자 — 확정분 모달 껍데기를 그대로 쓰는지, 줄 높이·잉크 축이 표와 같은지 본다(F3). */
 	async valueOrder() {
 		const entries = makeEntries();
 		const properties = PROPS.concat(['note.tags']);
@@ -929,16 +727,11 @@ const MODES = {
 		const modal = Modal.instances[Modal.instances.length - 1];
 		if (!modal) throw new Error('값 순서 대화상자가 안 열렸다');
 
-		// 닫기 X 는 코어가 그리는 요소다 — 스텁이 클래스만 만들어 두므로 아이콘 자리를 채워 박스 치수를 맞춘다.
 		modal.closeButtonEl.createSpan({ cls: 'mock-close-icon' });
 
 		return serialize(modal.containerEl);
 	},
 
-	/**
-	 * 노트 모달 한 장. `propertiesInDocument` 만 갈아 두 모드가 같은 코드를 탄다 —
-	 * 안내 띠가 붙었을 때만 자리가 달라지므로 그것 말고는 흔들 이유가 없다.
-	 */
 	async _modalPage(setting) {
 		const entries = makeEntries();
 		entries[0].file = { basename: 'Demo', name: 'Demo.base', path: 'Demo.base', extension: 'base' };
@@ -951,43 +744,21 @@ const MODES = {
 		const modal = Modal.instances[Modal.instances.length - 1];
 		if (!modal) throw new Error('모달이 안 열렸다 — 열기 경로를 확인하라');
 
-		// 닫기 버튼은 스텁이 이미 코어와 같은 클래스로 만든다 — 여기서는 아이콘 자리(--icon-m)만 채워
-		// 실물과 같은 26×26 박스가 되게 한다. 비워 두면 폭이 0 이라 위치 검수가 헛돈다.
 		modal.closeButtonEl.createSpan({ cls: 'mock-close-icon' });
-		// 편집기 본문은 스텁이 빈 상자로 두므로 높이를 가진 덩어리를 넣어 준다 — 머리띠 아래 자리를 봐야 한다.
 		const contentEl = modal.contentEl.find('view-content');
 		if (contentEl) contentEl.createDiv({ cls: 'mock-editor', text: '(노트 편집기 자리)' });
 
 		return serialize(modal.containerEl);
 	},
 
-	/** 모달 — 편집기 머리띠가 서고 코어 닫기 X 와 액션 버튼이 겹치지 않는지 본다. */
 	async modal() {
 		return MODES._modalPage('visible');
 	},
 
-	/** 속성 편집 안내 띠가 뜨는 경우 — 그 띠가 편집기 **아래**에 서야 X 와 겹치지 않는다. */
 	async modalNotice() {
 		return MODES._modalPage('hidden');
 	},
 
-	/**
-	 * 모달 안에서 연 층이 모달 뒤로 숨지 않는가(모달-1 후속 — 마스터 확인 "버튼을 누르면 나오는 화면이 모달 뒤로").
-	 *
-	 * 코어는 base 툴바 메뉴·새 항목 팝오버·링크 미리보기를 **body 직속**에 붙이고 `--layer-popover`(30)로 세운다.
-	 * 모달 컨테이너는 같은 body 직속에 `--layer-modal`(50)이라 그대로면 모달 밑에 깔린다. 그래서 이 모드는
-	 * 작업 공간 밖, body 직속에 층을 **코어가 붙이는 순서대로** 세운다(1.15.0 app.js 오프셋 — Modal.open 1230168,
-	 * 툴바 메뉴 `presenter.show(body)` 2116345, HoverPopover.position 2153665, 새 항목 안내 2210611).
-	 *
-	 *   [앞] 모달보다 먼저 열린 툴바 메뉴(대조군 — 모달 밑에 남아야 한다)
-	 *   우리 노트 모달(번들이 만든 트리 그대로)
-	 *   [뒤] 툴바 메뉴 · 새 항목 팝오버 · 새 항목 안내(툴팁) — 모달 위에 서야 한다
-	 *   [뒤] 코어 메뉴(우클릭·더보기) · 제안 목록 · 툴팁 — 원래부터 모달 위다(대조군 — 표식이 없어도 위여야 한다)
-	 *   [뒤] 나중에 열린 다른 모달(대조군 — 위 층들을 덮어야 한다)
-	 *
-	 * 코어 층의 요소는 손으로 쓴다 — 우리 코드가 만드는 것이 아니고, 클래스와 붙는 자리만 실물과 같으면 된다.
-	 * 우리 쪽 증거(모달 컨테이너의 클래스)는 번들이 만든 트리에서 나온다.
-	 */
 	async modalLayers() {
 		const modalHtml = await MODES._modalPage('visible');
 		const box = (left, top, width, height) => `left:${left}px;top:${top}px;width:${width}px;height:${height}px;`;
@@ -1005,11 +776,6 @@ const MODES = {
 		].join('');
 	},
 
-	/**
-	 * 노트 안 임베드(```base 코드블록) 경로. 코어는 마크다운 뷰 안의 `.bases-view` 에만 바깥 테두리를 걸고
-	 * 그 굵기는 뷰 종류별 변수로 켠다(app.css:14325·15351) — 탭에서는 멀쩡한데 임베드에서만 테두리가
-	 * 없던 결함이 이 경로에서만 보인다. 네이티브 표 임베드와 나란히 놓는다.
-	 */
 	async embed() {
 		const entries = makeEntries();
 		const { containerEl } = await mountView({}, { data: entries, properties: PROPS });
@@ -1020,19 +786,11 @@ const MODES = {
 			`<div class="block-language-base">${serialize(containerEl)}</div>`;
 	},
 
-	/**
-	 * 달력 월 보기 — 7열 그리드 · 오늘 틴트 · 주 경계를 넘는 막대 · `+N` 접힘 · 태스크가 한 화면에 선다.
-	 */
 	async calendar() {
 		const { containerEl } = await mountCalendar({ showTasks: true });
 		return serialize(containerEl);
 	},
 
-	/**
-	 * README 달력 그림 — `calendar` 와 같은 설정에 처음 README 그림의 표본과 오늘(`README_TODAY`)을 그대로 쓴다. 그 뒤 검사용으로
-	 * 더한 말줄임 표본 행은 빼고, 태스크 셋은 한 칸(14일)에 모은다 — 한 날짜 안의 차례(할 일 위·끝난 일 아래)가 그 칸에서 보인다.
-	 * 아이콘 자리(이전·다음, 색, 지난 미완료 태스크)는 코어 글리프로 채운다.
-	 */
 	async calendarReadme() {
 		return atToday(README_TODAY, async () => {
 			const entries = calendarEntries().filter((entry) => entry.file.basename !== '알약 말줄임 표본');
@@ -1042,13 +800,11 @@ const MODES = {
 		});
 	},
 
-	/** 속성·색을 끈 기본 칩 — 마스터 2차 8번("기본값도 배경색이 거의 없었으면")의 기준 화면이다. */
 	async calendarPlain() {
 		const { containerEl } = await mountCalendar({}, ['file.name']);
 		return serialize(containerEl);
 	},
 
-	/** `+N` 을 누른 상태 — 그 줄만 늘고 되접는 단추가 같은 자리에 남는지 본다(확정 2). */
 	async calendarExpanded() {
 		const { containerEl } = await mountCalendar({ showTasks: true });
 		const more = containerEl
@@ -1059,17 +815,11 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 주 보기 — 한 줄이라 임베드에 들어간다. 칸이 세로로 길어지는지 본다(A3). */
 	async calendarWeek() {
 		const { containerEl } = await mountCalendar({ showTasks: true, calendarView: 'week' });
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 칸 상태 겹침 — **주말이면서 오늘**인 날은 한 해에 100 번쯤 온다. 오늘이 평일인 날 돌려도 규칙을
-	 * 재려면 그 조합을 만들어야 해서, 오늘 칸에 주말 표식을 얹어 **어느 배경이 이기는지**를 computed 로 본다.
-	 * 속성 줄(C2)도 이 모드에서 함께 잰다.
-	 */
 	async calendarStates() {
 		const { containerEl } = await mountCalendar(
 			{
@@ -1083,24 +833,14 @@ const MODES = {
 		);
 		const today = containerEl.findAll('bases-plus-cal-day').filter((el) => el.hasClass('is-today'))[0];
 		if (today) today.addClass('is-weekend');
-		// `Wrap item text` 는 클래스 하나로 갈리는 규칙이라 살아 있는지 computed 로 본다(같은 화면에서 함께 잰다).
 		containerEl.find('bases-plus-calendar').addClass('is-wrap');
 
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 1.1 묶음 4 의 달력 셋을 한 화면에 세운다.
-	 *
-	 * - 진행중 막대(달력-6) — 종료가 없는 항목이 오늘까지 늘고, 그 끝이 점선이며 손잡이가 없다
-	 * - 제목 앞 알약(달력-5) — 체크박스가 아닌 속성이라 글리프 대신 알약이 선다
-	 * - 표시 3택(달력-3) — 파일과 태스크가 함께 선 상태
-	 */
 	async calendarProgress() {
 		const { containerEl } = await mountCalendar({
 			showTasks: 'both',
-			// 제목 앞은 상태(긴 값 표본이 폭 상한에 걸리는 자리), 오른쪽은 우선순위 — 둘이 다른 값이라야
-			// 어느 알약이 어느 속성인지 화면에서 갈린다.
 			checkboxProperty: 'note.status',
 			listProperty: 'note.due',
 			inProgressProperty: 'note.status',
@@ -1110,19 +850,13 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 표시 3택 가운데 태스크만(1.1 달력-3) — 파일 칩이 사라지고 태스크 줄만 남는다. */
 	async calendarTasksOnly() {
 		const { containerEl } = await mountCalendar({ showTasks: 'tasks' });
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 진행중 막대(1.1 달력-6)를 **두 뷰 나란히**. 같은 규칙·같은 키라 같은 항목이 같은 길이로 서야 하고,
-	 * 늘린 끝은 점선이며 그 자리에 끝단 손잡이가 없다.
-	 */
 	async progressPair() {
 		const stored = { inProgressProperty: 'note.status', inProgressValue: '진행중' };
-		// 세 번째 행만 진행중으로 바꾼다 — 그 행이 **종료가 없는 표본**(점 항목)이라 늘어나는 자리다.
 		const entries = makeEntries().map((entry, index) =>
 			index === 2
 				? Object.assign({}, entry, {
@@ -1130,7 +864,6 @@ const MODES = {
 				  })
 				: entry
 		);
-		// 주 배율로 본다 — 일 배율에서는 오늘까지 늘어난 끝이 화면 밖이라 **점선을 눈으로 못 본다**.
 		const timeline = await mountView(
 			Object.assign({ timelineUnit: 'week' }, TIMELINE_STORED, stored),
 			{ data: entries, properties: TIMELINE_PROPS },
@@ -1142,17 +875,11 @@ const MODES = {
 			`<div class="lab">달력 — 같은 규칙·같은 키</div><div class="view-content stage mod-auto">${serialize(calendar.containerEl)}</div>`;
 	},
 
-	/** 칸반 보드 — 열 넷(빈 열 하나 포함)·카드·열 바닥. 이번 골격의 기준 화면이다. */
 	async kanban() {
 		const { containerEl } = await mountKanban({});
 		return serialize(containerEl);
 	},
 
-	/**
-	 * README 칸반 캡처(1.2 요구 23) — 기본 화면 그대로(열 색·옵션을 켜지 않는다). 속성은 기한 하나만 보인다 — 제목 앞 체크박스와
-	 * 같은 값을 속성 줄로 한 번 더 보이면 캡처가 같은 말을 두 번 한다. 헤드리스 `setIcon` 은 빈 자리만 세우므로 `+` 에는 코어와
-	 * 같은 lucide 글리프를 채워 넣는다(색 단추는 평소 숨어 있어 빈 자리 그대로다).
-	 */
 	async kanbanReadme() {
 		const entries = kanbanEntries();
 		const properties = ['file.name', 'note.due'];
@@ -1165,15 +892,7 @@ const MODES = {
 		return serialize(mounted.containerEl).replace(/(class="bases-plus-group-add[^"]*"[^>]*>)<svg class="svg-icon"><\/svg>/g, `$1${plus}`);
 	},
 
-	/**
-	 * 카드에서 바로 고치기(1.2 요구 12 · 확인 시트) — 위 보드는 `Editable property` 가 체크박스 속성이라 값 알약 자리에 글리프가
-	 * 서고, 아래 보드는 첫 카드의 값 알약을 눌러 새 값 칸이 선 모습과 둘째 카드의 기한 줄을 눌러 입력이 선 모습이다.
-	 * 제안 목록(코어 팝업)은 스텁이라 그려지지 않는다 — 칸의 크기와 자리만 본다.
-	 */
 	async kanbanEditing() {
-		/*
-		 * 포커스는 문서에 하나뿐이라 편집기를 둘 열면 먼저 연 것이 닫힌다(보드가 달라도 같은 문서다) — 연 **그 순간** 직렬화한다.
-		 */
 		const board = (label, html) =>
 			`<div class="lab">${label}</div><div class="block-language-base"><div class="bases-embed" style="width:880px">${html}</div></div>`;
 		const glyph = await mountKanban({ listProperty: 'note.완료', checkboxProperty: null });
@@ -1190,10 +909,6 @@ const MODES = {
 			board('속성 줄(기한)을 누름 → 그 자리 입력', typingHtml);
 	},
 
-	/**
-	 * 끌리는 카드 — 칠한 열(18%) 위에서 끌리는 카드(열 색 30%)가 열과 구분되는지 본다. 각 칠한 열의 첫 카드에
-	 * 끌기 표식을 직접 단다(끌기 자체는 실브라우저 검사가 본다).
-	 */
 	async kanbanDragging() {
 		const { containerEl } = await mountKanban({ columnColors: { 진행중: 1, 대기: 8, 완료: 4 } });
 		for (const column of containerEl.findAll('bases-plus-kb-column')) {
@@ -1203,7 +918,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 카드 높이 세 갈래 — 같은 보드(열 색 셋)를 좁게 · 보통(기본) · 넓게로 나란히 세운다. */
 	async kanbanHeights() {
 		const parts = [];
 		for (const [height, label] of [['compact', 'Compact'], ['medium', 'Medium (default)'], ['large', 'Large']]) {
@@ -1213,10 +927,6 @@ const MODES = {
 		return parts.join('');
 	},
 
-	/**
-	 * 칸반 색과 카드 여유 — 같은 조건으로 전후를 견준다. 위: 열 색만(파랑·노랑·보라, 하나는 안 칠함).
-	 * 아래: 같은 열 색에 1.2 까지의 카드 색(`Color by` = status)을 켠 base — 1.2.x 부터는 칸반이 그 저장값을 읽지 않는다.
-	 */
 	async kanbanLook() {
 		const board = (label, html) =>
 			`<div class="lab">${label}</div><div class="block-language-base"><div class="bases-embed" style="width:960px">${html}</div></div>`;
@@ -1229,10 +939,6 @@ const MODES = {
 			board('같은 열 색 + 저장된 Color by(status)', serialize(byStatus.containerEl));
 	},
 
-	/**
-	 * 열 색(1.2 요구 15·20) — 진행중·완료에 색을 정하고 대기의 색 줄을 펼친 보드. 열 배경의 옅은 칠과 색 줄의 모습,
-	 * 그리고 색 단추가 머리에 손을 올렸을 때만 드러나는지(--sim 으로 호버를 켠다)를 본다.
-	 */
 	async kanbanColors() {
 		const { containerEl } = await mountKanban({ columnColors: { 진행중: 2, 완료: 3 } });
 		const columns = containerEl.findAll('bases-plus-kb-column');
@@ -1240,27 +946,20 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 제목 줄내림 세 갈래(1.2 요구 18) — 같은 보드를 한 줄 · 두 줄(기본) · 전부로 나란히 세운다. */
 	async kanbanTitles() {
 		const parts = [];
 		for (const [lines, label] of [['one', 'One line'], ['two', 'Two lines (default)'], ['all', 'Full title']]) {
 			const { containerEl } = await mountKanban({ titleLines: lines });
-			// 임베드 껍데기에 담아 높이를 내용대로 둔다 — 한 무대에 뷰 셋을 세우면 코어 `.bases-view` 의 flex-grow 가 셋을 눌러 접는다.
 			parts.push(`<div class="lab">Title lines — ${label}</div><div class="block-language-base"><div class="bases-embed" style="width:880px">${serialize(containerEl)}</div></div>`);
 		}
 		return parts.join('');
 	},
 
-	/** 잠긴 화면 — 수식 그룹에 옵션을 안 정했다. 카드가 잠기고 `+` 가 없고 안내 띠가 이유를 말한다(D3). */
 	async kanbanLocked() {
 		const { containerEl } = await mountKanban({}, { property: 'formula.구분', direction: 'ASC' });
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 노트 임베드 — 본문 폭 700px 이다. 열 셋이 넘침 없이 들어가는지(B2), 세로 스크롤을 우리가 만들지
-	 * 않는지(A3) 본다.
-	 */
 	async kanbanEmbed() {
 		const { containerEl } = await mountKanban({});
 
@@ -1268,7 +967,6 @@ const MODES = {
 			`<div class="block-language-base"><div class="bases-embed" style="width:700px">${serialize(containerEl)}</div></div>`;
 	},
 
-	/** 년·월 선택 창(1차 요청) — 월 12칸과 년 이동이 코어 어휘로 서는지 본다. */
 	async calendarPicker() {
 		const { containerEl } = await mountCalendar({});
 		containerEl.find('bases-plus-cal-period').dispatch('click');
@@ -1277,10 +975,6 @@ const MODES = {
 		return `<div class="modal-container mod-dim"><div class="modal-bg"></div>${serialize(modal.modalEl)}</div>`;
 	},
 
-	/**
-	 * 임베드 — 사용자가 높이를 낮게 준 경우다. 달력은 네 뷰 중 **임베드에서 잘릴 수 있는 유일한 뷰**라
-	 * 그 상황에서 안내 띠가 서는지, 우리가 세로 스크롤을 만들지 않았는지 본다(A4).
-	 */
 	async calendarEmbed() {
 		const { containerEl } = await mountCalendar({});
 
@@ -1288,58 +982,38 @@ const MODES = {
 			`<div class="block-language-base"><div class="bases-embed" style="height:260px">${serialize(containerEl)}</div></div>`;
 	},
 
-	/**
-	 * 연관 파일을 편 화면(1.1 타임라인-1 골격). 부모가 아웃링크를 갖고, 그중 하나는 **쿼리에 이미 있는
-	 * 파일**이다 — 중복 허용이 화면에 드러나야 한다.
-	 */
 	async timelineOutlinks() {
 		const { containerEl } = await mountOutlinks();
 		return serialize(containerEl);
 	},
 
-	/**
-	 * **게이트다.** 2026-08-08 취소 사유가 "임베드에서 동작하지 않음" 이었다 — 같은 화면을 노트 임베드
-	 * 껍데기(`.block-language-base`) 안에 넣어 연관 행이 실제로 그려지는지 본다.
-	 *
-	 * 임베드 껍데기가 하는 일이 둘이다: `.bases-view:empty` 를 감추고(뷰가 아무것도 안 넣으면 흔적 없이
-	 * 사라진다) 높이를 내용에 맡긴다(고정 높이 스크롤을 전제한 뷰는 잘린다).
-	 */
 	async timelineOutlinksEmbed() {
 		const { containerEl } = await mountOutlinks();
 		return `<div class="lab">OURS 임베드 — 연관 파일 펼침</div>` +
 			`<div class="block-language-base">${serialize(containerEl)}</div>`;
 	},
 
-	/** 발견 2 재현판 — 그룹 · 행 수동 순서 · 열 넷. 연관 행 격자를 `outlinkGrid` 로 잰다. */
 	async timelineOutlinksGrid() {
 		const { containerEl } = await mountOutlinks(outlinksGridOptions());
 		return serialize(containerEl);
 	},
 
-	/** 같은 표본을 가로로 민 상태 — 여백 열이 비면 그 틈으로 연관 행 자기 트랙이 비친다(캡처의 세로선). */
 	async timelineOutlinksGridScrolled() {
 		const { containerEl } = await mountOutlinks(outlinksGridOptions({ scrollLeft: 900 }));
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 1.2 — 연관 행을 보통 행처럼(시트 192행). 기본 색(팔레트 5)을 고른 화면이다. 연관 막대가 그 색을 따르는지
-	 * (`outlinks.barBg` — 고치기 전에는 연관 규칙의 명시도가 이겨 강조색으로 남았다), 막대 글자와 왼쪽 칸 값이
-	 * 서는지 `--probe` 로 잰다.
-	 */
 	async timelineOutlinksTinted() {
 		const { containerEl } = await mountOutlinks({ stored: { defaultColor: 5 } });
 		return serialize(containerEl);
 	},
 
-	/** 접힌 상태의 임베드 — 화살표만 서고 연관 행은 없다(기본값 화면). */
 	async timelineOutlinksEmbedCollapsed() {
 		const { containerEl } = await mountOutlinks({ expand: false });
 		return `<div class="lab">OURS 임베드 — 접힘(기본)</div>` +
 			`<div class="block-language-base">${serialize(containerEl)}</div>`;
 	},
 
-	/** 타임라인 기본 화면 — 축 3층 · 기간 막대 둘 · 점 항목 하나 · 오늘 틴트가 한 화면에 선다. */
 	async timeline() {
 		const entries = makeEntries();
 		const { containerEl } = await mountView(
@@ -1350,10 +1024,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 축이 화면보다 넓은 상태 — **가로 스크롤이 있어야** 확정 7 ⓑ(이름이 보이는 구간 왼쪽에 붙는다)를 잴 수 있다.
-	 * 기본 `timeline` 모드는 데이터가 두 주뿐이라 축이 화면 안에 다 들어와 스크롤이 0 이다.
-	 */
 	async timelineWide() {
 		const entries = wideEntries();
 		const { containerEl } = await mountView(
@@ -1364,10 +1034,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 가로로 스크롤한 상태(확정 7 ⓑ) — 막대 왼쪽이 왼쪽 판 밑으로 들어간 순간의 이름 자리를 본다.
-	 * 스크롤 갱신은 뷰의 실제 리스너로 돌린다(하네스와 같은 경로) — 그 결과가 직렬화돼 넘어간다.
-	 */
 	async timelineScrolled() {
 		const entries = wideEntries();
 		const { containerEl } = await mountView(
@@ -1380,16 +1046,11 @@ const MODES = {
 		scrollEl.scrollLeft = 400;
 		scrollEl.clientWidth = 883;
 		scrollEl.dispatch('scroll');
-		// 페이지가 같은 자리로 스크롤해야 계산 좌표와 실제 레이아웃을 나란히 놓을 수 있다.
 		scrollEl.setAttr('data-scroll-left', '400');
 
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 그룹 + 가로 스크롤 — 헤딩 글자가 **왼쪽에 남는지**를 실제 레이아웃에서 본다(마스터 1차 27번).
-	 * 선언만 보면 `sticky` 라 통과하는데, `overflow: hidden` 이 스크롤 컨테이너를 만들어 죽어 있었다.
-	 */
 	async timelineScrolledGroup() {
 		const entries = wideEntries();
 		const { containerEl, view } = await mountView(
@@ -1416,10 +1077,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 회귀 재현판 — 행이 많고 · 그룹 기준이 걸려 있고 · **그룹 순서만 켜진** 상태(행에는 손잡이가 없어
-	 * 여백 열이 비는 조건 · 5차 요청). 행과 트랙의 짝, 여백 열 자리채움을 함께 본다.
-	 */
 	async timelineRegression() {
 		const entries = makeEntries(24);
 		const { containerEl, view } = await mountView(
@@ -1437,17 +1094,12 @@ const MODES = {
 		);
 		view.config.groupBy = { property: 'note.status', direction: 'ASC' };
 		view.onDataUpdated();
-		// 되풀이 갱신으로 요소 풀이 어긋날 기회를 준다.
 		view.onDataUpdated();
 		view.onDataUpdated();
 
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 그룹 수동 순서 — 헤딩 손잡이가 선 평상시 모습(마스터 2차 요청). `--sim` 이 손잡이를 드러내고
-	 * 드래그 중 상태(`is-being-dragged`)도 함께 세워 두 장면을 한 화면에서 잰다.
-	 */
 	async timelineGroupOrder() {
 		const entries = makeEntries();
 		const { containerEl, view } = await mountView(
@@ -1465,17 +1117,12 @@ const MODES = {
 		view.config.groupBy = { property: 'note.status', direction: 'ASC' };
 		view.onDataUpdated();
 
-		// 둘째 헤딩을 끌고 있는 상태로 둔다 — 드래그 중 고스트의 배경·폭이 이 라운드의 판정 대상이다.
 		const headings = containerEl.findAll('bases-plus-group-heading').filter((el) => el.style.display !== 'none');
 		if (headings[1]) headings[1].addClass('is-being-dragged');
 
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 주 배율 — 40px 칸에 `8월 3일` 이 들어가지 않아 시작일 라벨이 겹쳤다(마스터 1차 15번).
-	 * 좁은 칸에서는 글자를 솎아 내 겹침을 없앤다. `--mode` 로 넓은 단계(`week-wide`)도 함께 본다.
-	 */
 	async timelineWeek() {
 		const entries = wideEntries();
 		const { containerEl } = await mountView(
@@ -1496,13 +1143,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 화면이 데이터보다 넓을 때 — 축이 **화면 끝까지** 가는지 본다(마스터 1차 요청 3번).
-	 * 임베드는 폭이 좁아 늘 넘쳤고, base 를 직접 열었을 때만 오른쪽에 격자도 행 선도 없는 띠가 남았다.
-	 * Node 에는 레이아웃이 없어 뷰가 화면 폭을 모른다 — 실물처럼 폭을 심어 다시 그린다.
-	 *
-	 * 같이 쓰기: `node test/preview/render.cjs timelineFill --width=1400px --shot`
-	 */
 	async timelineFill() {
 		const entries = makeEntries();
 		const { containerEl, view } = await mountView(
@@ -1517,10 +1157,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 수동 순서 + 가로 스크롤 — 여백 열이 **스크롤에도 남는지** 본다(마스터 1차 31번).
-	 * 예전에는 줄의 왼쪽 여백이라 16px 만 흘러 나가 손잡이가 사라지고 표의 선이 끊어져 보였다.
-	 */
 	async timelineOrdering() {
 		const entries = wideEntries();
 		const { containerEl } = await mountView(
@@ -1538,10 +1174,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 색 대화상자 — 스와치가 실제로 **색으로 칠해지는지** 본다. 모달은 코어가 `body` 직속으로 그려
-	 * 우리 뷰 바깥에 서므로, 팔레트 변수를 뷰에만 정의하면 여기서 빈 네모가 된다(마스터 1차 21번).
-	 */
 	async timelineColorModal() {
 		const entries = makeEntries();
 		const { containerEl } = await mountView(
@@ -1560,7 +1192,6 @@ const MODES = {
 		return serialize(modal.containerEl);
 	},
 
-	/** 색을 켠 화면(확정 8) — 채움 20% + 왼쪽 3px 띠, 글자가 본문색이라 어느 색에서도 읽힌다. */
 	async timelineColor() {
 		const entries = makeEntries();
 		const { containerEl } = await mountView(
@@ -1571,10 +1202,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * **색을 안 켠 기본 막대**(1.1 공통-2). 전·후를 나란히 볼 자리다 — 고치기 전에는 이 화면이
-	 * 강조색 100% 채움이었고("꽉 채우면 답답해"), 지금은 색 지정 막대와 같은 20% 채움 + 왼쪽 띠다.
-	 */
 	async timelineDefault() {
 		const entries = makeEntries();
 		const { containerEl } = await mountView(
@@ -1585,7 +1212,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 기본 색을 직접 고른 상태 — 팔레트에 없는 hex 가 막대·띠에 그대로 온다(1.1 공통-3). */
 	async timelineDefaultPicked() {
 		const entries = makeEntries();
 		const { containerEl } = await mountView(
@@ -1596,10 +1222,6 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 타임라인 막대와 달력 칩을 **한 화면에** 세운다 — 두 뷰가 같은 기본 색을 받았을 때 같은 그림인지는
-	 * 나란히 놓아야만 보인다(1.1 공통-2 의 요구가 "타임라인을 달력과 같게" 였다).
-	 */
 	async colorPair() {
 		const entries = makeEntries();
 		const timeline = await mountView(
@@ -1607,14 +1229,12 @@ const MODES = {
 			{ data: entries, properties: TIMELINE_PROPS },
 			'bases-plus-timeline'
 		);
-		// **주 보기로는 못 본다** — 표본 항목이 이번 달 4~20 일에 있어 이번 주 칸은 비어 있다(첫 캡처에서 잡혔다).
 		const calendar = await mountCalendar({ defaultColor: 5 }, ['file.name']);
 
 		return `<div class="lab">타임라인 — 기본 색(팔레트 5)</div><div class="view-content stage">${serialize(timeline.containerEl)}</div>` +
 			`<div class="lab">달력 — 같은 기본 색</div><div class="view-content stage mod-auto">${serialize(calendar.containerEl)}</div>`;
 	},
 
-	/** 그룹 + 항목 추가 `+` 가 함께 선 화면. 헤딩 글자가 sticky 인지도 여기서 본다(E1). */
 	async timelineGrouped() {
 		const entries = makeEntries();
 		const { containerEl, view } = await mountView(
@@ -1634,17 +1254,11 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 네이티브 표 구조를 그대로 재현해 우리 표와 위아래로 놓는다 — 테두리·치수 대조용. */
-	/** 그래프 — 목업 01 과 같은 구성(시리즈 둘 · x 는 날짜 · 값 없는 구간에서 선이 끊긴다). */
 	async graph() {
 		const { containerEl } = await mountGraph({});
 		return serialize(containerEl);
 	},
 
-	/*
-	 * y 범위 3택(1.1 그래프-1). **표본이 좁아야 뜻이 보인다** — 값이 70~75 인 계열이라야 0 을 강제로
-	 * 포함하던 축이 변화를 얼마나 눌렀는지가 화면에 드러난다(마스터 카드 문면).
-	 */
 	async graphRangeZero() {
 		const { containerEl } = await mountGraph({}, graphNarrow());
 		return serialize(containerEl);
@@ -1655,26 +1269,22 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/** 직접 지정 + 범위 밖 값 둘 — 잘린 점·끊긴 선과 안내 띠가 한 화면에 선다. */
 	async graphRangeManual() {
 		const entries = graphNarrow().concat(graphNarrowOutliers());
 		const { containerEl } = await mountGraph({ yRange: 'manual', yMin: '68', yMax: '78' }, entries);
 		return serialize(containerEl);
 	},
 
-	/** 높이를 직접 정한 화면 — 플롯이 그 값으로 서고 눈금이 그만큼 준다(마스터 의견). */
 	async graphSized() {
 		const { containerEl } = await mountGraph({ plotHeight: '120' }, graphNarrow(), 120);
 		return serialize(containerEl);
 	},
 
-	/** 점이 뭉치는 밀도 — `Auto` 가 솎고 선만 남기는지, 선이 모든 값을 지나는지 본다(확정 3). */
 	async graphDense() {
 		const { containerEl } = await mountGraph({}, graphEntries(400));
 		return serialize(containerEl);
 	},
 
-	/** 시리즈 아홉 — 아홉째가 첫째와 같은 색에 파선인지 본다(C2·H). */
 	async graphSeries() {
 		const { containerEl } = await mountGraph(
 			{ yUnits: [] },
@@ -1685,44 +1295,31 @@ const MODES = {
 		return serialize(containerEl);
 	},
 
-	/**
-	 * 노트 임베드 — 높이가 auto 라 백분율이 풀리고 플롯이 기본 크기(`flex-basis` 500px, 1.2 요구 39)로 선다(A3).
-	 * 임베드는 `overflow: hidden` 이라 우리가 만든 높이가 잘리면 그대로 사라진다.
-	 */
 	async graphEmbed() {
-		// 임베드에서는 플롯이 기본 500px 로 선다 — 무대와 다른 상자라 그 값으로 심는다(1.1 까지는 하한 180px).
 		const { containerEl } = await mountGraph({}, graphEntries(6), 500);
 		return `<div class="lab">OURS 임베드</div><div class="block-language-base bases-embed">${serialize(containerEl)}</div>`;
 	},
 
-	/**
-	 * x 창 — 석 달치에서 30일 창을 잡은 상태. 띠(네이티브 가로 스크롤바)가 서고 손잡이가 전체의 3분의 1쯤
-	 * 되는지, 선이 창 경계에서 잘리는지 본다. 스크롤 자리는 오른쪽 끝(최근)이다.
-	 */
 	async graphWindow() {
 		const { containerEl, view } = await mountGraph({ xWindow: '30' }, graphEntries(90));
 		const rail = containerEl.find('bases-plus-graph-rail');
 		const track = containerEl.find('bases-plus-graph-rail-track');
 
-		// 브라우저가 할 일(스타일 폭 → 실제 폭)을 대신 심고 다시 그린다 — 그래야 스크롤 자리가 계산된다.
 		rail.clientWidth = graphStageWidth() - 36 - 8;
 		track.offsetWidth = Math.round(parseFloat(track.style.width || '0'));
 		view.onDataUpdated();
 		track.offsetWidth = Math.round(parseFloat(track.style.width || '0'));
-		// 정적 페이지에는 스크롤 위치가 없다 — probe 스크립트가 되살리는 자리에 적어 둔다.
 		rail.setAttr('data-scroll-left', String(Math.max(0, track.offsetWidth - rail.clientWidth)));
 
 		return serialize(containerEl);
 	},
 
-	/** 범례를 눌러 첫 시리즈를 감춘 상태 — 줄이 자리를 지키고 흐려지는지, 축이 비켜 주는지 본다. */
 	async graphLegendOff() {
 		const { containerEl } = await mountGraph({});
 		containerEl.find('bases-plus-graph-legend-item').dispatch('click');
 		return serialize(containerEl);
 	},
 
-	/** x 미지정 — 빈 좌표축 없이 안내 띠만 서는지 본다(D). */
 	async graphEmpty() {
 		const { containerEl } = await mountGraph({ xProperty: null }, null, null, []);
 		return serialize(containerEl);
@@ -1734,10 +1331,6 @@ const MODES = {
 	},
 };
 
-/**
- * 네이티브 표 목업. 네이티브는 `.bases-tr`·`.bases-td` 가 position:absolute 라 가상 스크롤러가 넣어 주는
- * 좌표가 있어야 선다 — 그 좌표를 직접 박아 실제 화면과 같은 결과를 만든다(app.css:15398·15615·15626).
- */
 function nativeMock() {
 	const widths = [353, 177, 177, 176];
 	const xs = [];
@@ -1747,7 +1340,6 @@ function nativeMock() {
 	const head = widths.map((w, i) =>
 		`<div class="bases-td" style="inset-inline-start:${xs[i]}px;width:${w}px">` +
 		`<div class="bases-table-header"><div class="bases-table-header-label">` +
-		// 네이티브 헤더도 라벨 안에 유형 아이콘을 둔다 — 빼면 우리 쪽에만 아이콘이 있는 것처럼 보인다.
 		`<div class="bases-table-header-icon"></div>` +
 		`<div class="bases-table-header-name">${DISPLAY[PROPS[i]]}</div></div></div>` +
 		`<div class="bases-table-header-resizer"></div></div>`
@@ -1770,13 +1362,9 @@ function nativeMock() {
 		`</div></div></div>`;
 }
 
-// ── 페이지 조립 ────────────────────────────────────────────────────────────────────────
-/** 로드 순서(app.css → styles.css)를 실제와 같게 둔다 — 같은 명시도의 규칙 다툼이 재현돼야 한다. */
 function buildPage(bodyHtml, opts) {
 	const modalModes = opts.mode === 'modal' || opts.mode === 'valueOrder' || opts.mode === 'timelineColorModal' || opts.mode === 'calendarPicker';
-	// 층 순서를 보는 모드는 코어처럼 **body 직속**에 붙인다 — 작업 공간 안에 두면 쌓임 맥락이 실물과 달라진다.
 	const bodyLevel = opts.mode === 'modalLayers';
-	// `colorPair` 는 `compare` 처럼 무대를 **자기 안에** 둘 세운다 — 바깥에서 한 번 더 감싸면 이중이 된다.
 	const stage = opts.mode === 'compare' || opts.mode === 'colorPair' || opts.mode === 'progressPair' || modalModes || bodyLevel || opts.mode === 'embed' ? '' :
 		`<div class="view-content stage">${bodyHtml}</div>`;
 	const inner = bodyLevel ? '' : stage || bodyHtml;
@@ -1867,7 +1455,6 @@ ${bodyLevel ? bodyHtml : ''}
 </body></html>`;
 }
 
-/** 페이지 안에서 계산해 회수하는 값들 — 선언이 살아 있는지, 열이 맞는지는 computed 로만 확인된다. */
 const PROBE_SCRIPT = `
 (function () {
   // 직렬화된 스크롤 위치를 되살린다 — 그 상태로 계산된 이름 좌표와 실제 레이아웃을 나란히 놓기 위해서다.
@@ -3508,17 +3095,6 @@ const PROBE_SCRIPT = `
 })();
 `;
 
-/**
- * 열 폭 실측 — **브라우저 안에서** 열마다 필요한 폭과 배정된 폭을 나란히 낸다(표-6 · 묶음 1 도구).
- *
- * 왜 따로 있나 — 자동 열 폭은 `tableView.measureContentWidth()` 가 **Node 안에서** 계산해 인라인
- * `flex` 로 직렬화된다. 그런데 스텁 요소의 `scrollWidth`·`clientWidth` 는 0 고정이라(obsidian-stub.cjs)
- * 그 계산이 언제나 하한(40)으로 떨어진다. 즉 프리뷰가 보여 주는 열 폭은 허구다. 여기서는 같은 알고리즘을
- * **레이아웃이 있는 브라우저에서 다시 돌려** 허구와 실물을 같은 표에 놓는다.
- *
- * `needs` 는 `measureContentWidth` 와 같은 규칙이다 — 자식의 넘침까지 보고(안쪽 스크롤 컨테이너에서
- * 넘침이 끊긴다) 상·하한(40 · 300)으로 자른다. 그래서 "코드가 레이아웃을 볼 수 있었다면 잡았을 폭" 이다.
- */
 const MEASURE_SCRIPT = `
 (function () {
   const out = document.getElementById('measure');
@@ -3638,20 +3214,12 @@ const MEASURE_SCRIPT = `
 })();
 `;
 
-// ── FakeEl → HTML ─────────────────────────────────────────────────────────────────────
 function esc(value) {
 	return String(value).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 }
 
-/*
- * 코어 글리프 — 스텁 `setIcon` 은 이름만 남겨 아이콘 자리가 빈 svg 다(아래 serialize). 남에게 보이는 그림(README)은
- * 코어가 실제로 심는 글리프가 있어야 해서, 설치본에서 뽑은 `.assets/app.js` 의 아이콘 자료를 코어 getIcon 과 같은 규칙으로
- * 읽어 svg 를 짓는다(1.15.0 app.js 오프셋 — 이름 판정 1159050, 루시드 도형 풀기 1138519, svg 속성 1138197). `lucide-` 이름은
- * 루시드 자료에서, 그 밖은 코어 자체 아이콘(`right-triangle` 등)에서 찾는다. 글리프는 리포에 싣지 않는다 — 자산은 공개하지 않는다.
- */
 const SVG_ATTRS = 'xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"';
 let appSource = null;
-/** serialize 가 빈 아이콘 자리를 채울 때 부른다 — `serializeWithGlyphs` 동안만 선다. */
 let glyphFor = null;
 
 function coreGlyph(name) {
@@ -3667,7 +3235,6 @@ function coreGlyph(name) {
 	const at = appSource.search(new RegExp(`(?:"${quoted(id)}"|[,{]${quoted(id)}):\\[\\[`));
 	if (at === -1) return null;
 
-	// 도형 배열의 끝 — 경로 글자 안의 괄호는 건너뛴다.
 	const open = appSource.indexOf('[[', at);
 	let depth = 0;
 	let close = open;
@@ -3677,7 +3244,6 @@ function coreGlyph(name) {
 		else if (c === '[') depth++;
 		else if (c === ']' && --depth === 0) break;
 	}
-	// 압축된 리터럴(`!0`, `.5`)을 JSON 으로 고쳐 읽는다.
 	const shapes = JSON.parse(appSource.slice(open, close + 1).replace(/!0/g, '1').replace(/!1/g, '0').replace(/([[,])(-?)\.(\d)/g, '$1$20.$3'));
 	const shape = (s) => {
 		switch (s[0]) {
@@ -3694,13 +3260,11 @@ function coreGlyph(name) {
 	return `<svg ${SVG_ATTRS} class="svg-icon lucide-${id}">${shapes.map(shape).join('')}</svg>`;
 }
 
-/** 아이콘 자리에 코어 글리프를 채워 직렬화한다 — README 그림 장면이 쓴다. */
 function serializeWithGlyphs(el) {
 	glyphFor = coreGlyph;
 	try { return serialize(el); } finally { glyphFor = null; }
 }
 
-/** setCssStyles 로 들어간 인라인 스타일(열 폭 등)까지 실어야 실물과 같아진다. */
 function serialize(el) {
 	const cls = Array.from(el.classes).join(' ');
 	const attrs = Object.keys(el.attrs)
@@ -3710,14 +3274,8 @@ function serialize(el) {
 	const declarations = Object.keys(el.style)
 		.filter((name) => el.style[name] !== '' && el.style[name] !== undefined)
 		.map((name) => `${name.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())}:${el.style[name]}`);
-	// 감춘 요소는 위 `style.display: none` 으로 이미 실린다 — 스텁 `hide()` 가 실물처럼 그 값만 바꾼다(1.15.0).
 
 	const style = declarations.length ? ` style="${esc(declarations.join(';'))}"` : '';
-	// 입력칸의 현재 값은 attr 이 아니라 프로퍼티로 들어간다(inputEl.value = ...) — 화면에 글자가 보이게 실어 준다.
-	// input 은 value 속성으로, **textarea 는 내용으로** 실어야 한다(속성으로 주면 빈 칸으로 그려진다).
-	//
-	// setIcon 스텁은 요소를 안 만들고 이름만 남긴다 — 여기서 실물과 같은 `svg.svg-icon` 을 세워
-	// 코어의 아이콘 치수 규칙(app.css:7921)이 그대로 걸리게 한다. 그래야 버튼 상자·글리프 축을 잰다.
 	const inner = el.tag === 'textarea'
 		? esc(el.value || '')
 		: el.text
@@ -3726,25 +3284,18 @@ function serialize(el) {
 				? el.children.map(serialize).join('')
 				: el.iconName ? (glyphFor && glyphFor(el.iconName)) || '<svg class="svg-icon"></svg>' : '';
 	const value = el.tag === 'input' && el.value ? ` value="${esc(el.value)}"` : '';
-	// disabled 는 프로퍼티로만 세워진다(실물 button 은 속성으로 되비춘다) — 여기서 그 반영을 대신한다.
 	const disabled = el.tag === 'button' && el.disabled ? ' disabled' : '';
 	const open = `<${el.tag}${cls ? ` class="${esc(cls)}"` : ''}${attrs}${value}${disabled}${style}>`;
 
 	return el.tag === 'input' ? open : `${open}${inner}</${el.tag}>`;
 }
 
-// ── 크로미움 ──────────────────────────────────────────────────────────────────────────
 function findChrome() {
 	if (process.env.CHROME) return process.env.CHROME;
 
 	const cacheDir = path.join(os.homedir(), 'Library', 'Caches', 'ms-playwright');
 	if (!fs.existsSync(cacheDir)) return null;
 
-	/*
-	 * **캡처는 chrome-headless-shell 빌드로만 된다** — 풀 Chrome for Testing 은 `--screenshot` 에서
-	 * 라스터화를 마치지 못하고 멈춘다(실측). probe(--dump-dom)는 둘 다 되므로 shell 을 먼저 찾고
-	 * 없을 때만 풀 빌드로 내려간다.
-	 */
 	const candidates = [
 		['chromium_headless_shell-', ['chrome-headless-shell-mac-arm64', 'chrome-headless-shell-mac'], 'chrome-headless-shell'],
 		['chromium-', ['chrome-mac-arm64', 'chrome-mac'], path.join('Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing')],
@@ -3773,7 +3324,6 @@ function runChrome(args) {
 	});
 }
 
-// ── 진입점 ────────────────────────────────────────────────────────────────────────────
 async function main() {
 	const args = process.argv.slice(2);
 	const mode = args.find((a) => !a.startsWith('--')) || 'table';
@@ -3787,7 +3337,6 @@ async function main() {
 
 	if (!MODES[mode]) throw new Error(`모르는 모드: ${mode} (${Object.keys(MODES).join(' · ')})`);
 
-	// 화면 언어 — `--lang=ko` 면 우리 컨트롤 문구가 한글로 나온다(실물은 옵시디언 설정을 읽는다).
 	if (typeof stub.setLanguage === 'function') stub.setLanguage(flagValue('lang', 'en'));
 	if (!fs.existsSync(APP_CSS)) throw new Error(`app.css 가 없다 — 먼저 돌린다: node ${path.relative(process.cwd(), path.join(__dirname, 'extract-app-assets.cjs'))}`);
 	if (!fs.existsSync(BUNDLE)) throw new Error('main.js 가 없다 — 먼저 `npm run build`');
@@ -3808,7 +3357,6 @@ async function main() {
 		const dom = runChrome(['--dump-dom', `file://${pagePath}`]);
 		const dump = (id) => {
 			const match = dom.match(new RegExp(`<pre id="${id}">([\\s\\S]*?)</pre>`));
-			// --dump-dom 은 HTML 이스케이프된 본문을 준다 — JSON 으로 되돌리려면 되돌려 놓는다.
 			return match
 				? match[1].replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&')
 				: `(${id} 결과 없음)`;

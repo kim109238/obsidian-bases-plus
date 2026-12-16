@@ -1,6 +1,6 @@
 {
   "name": "obsidian-bases-plus",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Adds timeline, calendar, graph and kanban views to Bases, plus paging, group controls, manual ordering and configurable open targets in an enhanced table view.",
   "main": "main.js",
   "private": true,

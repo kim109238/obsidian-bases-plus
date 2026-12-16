@@ -993,7 +993,7 @@
 		background-image: linear-gradient(var(--background-modifier-hover), var(--background-modifier-hover));
 	}
 
-	.bases-plus-timeline.is-pane-scrolled .bases-plus-tl-corner-cols:has(> .bases-plus-th.has-collapse-all:hover) ~ .bases-plus-head-collapse {
+	.bases-plus-timeline.is-pane-scrolled .bases-plus-tl-corner.is-collapse-head-hovered > .bases-plus-head-collapse {
 		background-image: linear-gradient(var(--bases-table-header-background-hover), var(--bases-table-header-background-hover));
 	}
 }

@@ -1,21 +1,4 @@
 'use strict';
-/**
- * 실브라우저 검증 — `npm run test:realbrowser`
- *
- * `npm test` 는 노드에서 가짜 DOM 으로 돈다. 이 검사는 같은 번들을 **진짜 브라우저의 진짜 DOM** 위에 올리고
- * 진짜 입력·진짜 HTML5 드래그로 끌어, "하네스는 통과하고 실기동에서 실패하는" 계열을 잡는다(README).
- * 브라우저가 필요해 `npm test` 와 따로 둔다.
- *
- *   node test/realbrowser/run.cjs [--plugin=<plugin 폴더>] [--only=이름,이름] [--keep] [--shots]
- *     --plugin  다른 트리를 잰다(예: 고치기 전 코드로 대조). 기본은 이 파일이 든 plugin 폴더
- *     --only    시나리오 일부만(이름은 scenarios.cjs)
- *     --keep    산출물 폴더(페이지 · 캡처)를 남긴다. 실패하면 늘 남긴다
- *     --shots   시나리오마다 캡처를 남긴다
- *   환경 변수 CHROME=<실행 파일>  브라우저를 직접 정한다
- *
- * 하나라도 어긋나면 종료 코드 1 이다. 브라우저·자산·빌드가 없을 때도 무엇을 해야 하는지 알리고 1 로 끝낸다 —
- * 조용히 통과하지 않는다.
- */
 const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');
@@ -41,9 +24,6 @@ function fail(message) {
 	process.exit(1);
 }
 
-// ── 준비물 확인 ──────────────────────────────────────────────────────────────────────
-
-/** 번들이 src 보다 오래됐으면 옛 코드를 재게 된다 — 빌드를 건너뛴 결과를 통과로 내지 않는다. */
 function checkBundle() {
 	const bundle = path.join(pluginDir, 'main.js');
 	if (!fs.existsSync(bundle)) fail(`번들이 없다: ${bundle}\n  먼저 plugin 폴더에서 \`npm run build\` 를 돌린다.`);
@@ -72,10 +52,6 @@ function checkAssets() {
 	return fs.existsSync(source) ? fs.readFileSync(source, 'utf8').trim() : '버전 기록 없음 — preview:assets 를 다시 돌리면 남는다';
 }
 
-/**
- * 브라우저 — Playwright 캐시의 **chrome-headless-shell** 을 먼저 찾는다. 풀 Chrome for Testing 은 헤드리스 캡처에서
- * 멈추는 일이 있어(프리뷰 도구와 같은 판단) 셸이 없을 때만 쓴다.
- */
 function findChrome() {
 	if (process.env.CHROME) {
 		if (!fs.existsSync(process.env.CHROME)) fail(`CHROME 이 가리키는 파일이 없다: ${process.env.CHROME}`);
@@ -130,12 +106,6 @@ function findChrome() {
 	);
 }
 
-// ── 브라우저와 CDP ──────────────────────────────────────────────────────────────────
-
-/**
- * 브라우저를 띄우고 디버깅 주소를 **stderr 에서 읽는다**(`--remote-debugging-port=0` 이 빈 포트를 고르고
- * 그 주소를 찍는다). 고정 포트를 기다리며 폴링하면 이미 쓰는 포트·늦은 기동에서 조용히 어긋난다.
- */
 function launch(chrome, workDir) {
 	const profile = path.join(workDir, 'profile');
 	const flags = [
@@ -175,7 +145,6 @@ async function connect(port) {
 			const page = list.find((target) => target.type === 'page');
 			if (page) return page.webSocketDebuggerUrl;
 		} catch (error) {
-			// 막 떴다 — 잠시 뒤 다시 본다.
 		}
 		await new Promise((resolve) => setTimeout(resolve, 100));
 	}
@@ -215,7 +184,6 @@ function cdpClient(url) {
 			const id = ++seq;
 			ws.send(JSON.stringify({ id, method, params: params || {} }));
 			return new Promise((resolve, reject) => {
-				// 응답이 끊기면 검사가 영영 멈춘다 — 시간을 넘기면 실패로 돌린다.
 				const timer = setTimeout(() => {
 					pending.delete(id);
 					reject(new Error(`${method}: 10초 안에 응답이 없다`));
@@ -223,7 +191,6 @@ function cdpClient(url) {
 				pending.set(id, { resolve, reject, method, timer });
 			});
 		},
-		/** 그 이벤트를 한 번 기다린다. 시간 안에 안 오면 null. */
 		waitEvent(method, ms) {
 			return new Promise((resolve) => {
 				const waiter = { method, resolve: () => {} };
@@ -242,7 +209,6 @@ function cdpClient(url) {
 	};
 }
 
-/** 이미 끝났으면 바로, 아니면 끝날 때까지(최대 5초). */
 function waitExit(child) {
 	if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
 	return new Promise((resolve) => {
@@ -253,8 +219,6 @@ function waitExit(child) {
 		});
 	});
 }
-
-// ── 실행 ─────────────────────────────────────────────────────────────────────────────
 
 async function main() {
 	checkBundle();
@@ -298,7 +262,6 @@ async function main() {
 			evaluate,
 			mouse,
 			sleep,
-			/** 손으로 끄는 것처럼 여러 걸음으로 나눠 움직인다. `buttons` 를 줘야 pointermove 에 눌림이 실린다. */
 			async glide(from, to, steps, buttons) {
 				for (let i = 1; i <= steps; i++) {
 					await mouse('mouseMoved', from.x + ((to.x - from.x) * i) / steps, from.y + ((to.y - from.y) * i) / steps, { buttons });
@@ -312,7 +275,6 @@ async function main() {
 					try {
 						if (await evaluate('window.__ready === true')) return;
 					} catch (error) {
-						// 아직 로드 중이다.
 					}
 				}
 				throw new Error('페이지가 준비되지 않았다(번들 로드 실패일 수 있다)');
@@ -354,10 +316,8 @@ async function main() {
 	console.log(`\n결과 — 통과 ${pass} / 실패 ${failures.length} (${seconds}초)`);
 	failures.forEach((name) => console.log('  - ' + name));
 
-	// 브라우저가 프로필을 다 놓은 뒤에 지운다.
 	await waitExit(child);
 	if (failures.length > 0 || keep) {
-		// 프로필은 크기만 차지한다 — 페이지·캡처만 남긴다.
 		fs.rmSync(path.join(workDir, 'profile'), { recursive: true, force: true });
 		console.log(`  산출물: ${workDir}`);
 	} else {
