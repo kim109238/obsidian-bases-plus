@@ -4095,7 +4095,7 @@ async function calendarTests() {
 		check(
 			'옵션 순서가 명세 F 그대로다(묶음을 편 차례)',
 			options.map((o) => o.key).join(',') ===
-				'startDate,endDate,openMode,calendarView,itemsPerDay,weekStart,colorBy,wrapItems,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,showTasks,taskNoteName,inProgressProperty,inProgressValue',
+				'startDate,endDate,openMode,calendarView,itemsPerDay,weekStart,colorBy,wrapItems,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,showTasks,taskNoteName,taskDoneFromStart,inProgressProperty,inProgressValue',
 			options.map((o) => o.key).join(',')
 		);
 		check('날짜 속성 둘이 맨 위다', options[0].type === 'property' && options[1].type === 'property');
@@ -6164,6 +6164,222 @@ async function calendarTaskSpanTests() {
 
 		const bar = taskPieces(containerEl, 'Tasks 가 준 막대');
 		check('Tasks 캐시의 시작일(getter)로도 막대가 선다', bar.length === 1 && bar[0].to - bar[0].from === 2, JSON.stringify(bar.map((p) => [p.from, p.to])));
+		view.unload();
+	}
+
+	console.log('\n[408] 완료 태스크도 시작(🛫)부터 막대 — 옵션 `Completed tasks from start`(기본 끔)');
+	resetStubs();
+	{
+		const tue = weekSafeFrom();
+		const wed = shiftDay(tue, 1);
+		const thu = shiftDay(tue, 2);
+		const lines = [
+			`- [x] 예시 막대 🛫 ${isoOf(tue)} 📅 ${isoOf(wed)} ✅ ${isoOf(wed)}`,
+			`- [x] 늦게 끝낸 일 🛫 ${isoOf(tue)} 📅 ${isoOf(wed)} ✅ ${isoOf(thu)}`,
+			`- [x] 거꾸로 끝낸 일 🛫 ${isoOf(thu)} ✅ ${isoOf(tue)}`,
+			`- [x] 같은 날 끝낸 일 🛫 ${isoOf(wed)} ✅ ${isoOf(wed)}`,
+			`- [x] 기한 없이 끝낸 일 🛫 ${isoOf(tue)} ✅ ${isoOf(thu)}`,
+			`- [x] 완료일 없는 완료 🛫 ${isoOf(tue)} 📅 ${isoOf(thu)}`,
+			`- [x] 시작만 있는 완료 🛫 ${isoOf(tue)}`,
+			`- [-] 취소에 시작 🛫 ${isoOf(tue)} ❌ ${isoOf(thu)}`,
+			`- [ ] 이어진 할 일 🛫 ${isoOf(tue)} 📅 ${isoOf(thu)}`,
+			`- [x] 반복 회차 🔁 every week when done 🛫 ${isoOf(tue)} 📅 ${isoOf(wed)} ✅ ${isoOf(wed)}`,
+		];
+		const host = () => [calEntry('업무 노트', isoOf(dayOfMonth(2)))];
+		const span = (containerEl, text) => taskPieces(containerEl, text).map((p) => [p.from, p.to, p.taskEl.hasClass('is-span')]);
+		const single = (containerEl, text, at) =>
+			tasksOn(containerEl, at).indexOf(text) !== -1 && taskPieces(containerEl, text).every((p) => p.from === p.to && !p.taskEl.hasClass('is-span'));
+		const bar = (containerEl, text, days) => {
+			const pieces = taskPieces(containerEl, text);
+			return pieces.length === 1 && pieces[0].to - pieces[0].from === days && pieces[0].taskEl.hasClass('is-span');
+		};
+
+		const off = await mountCalendar12(host(), lines, { itemsPerDay: '20' });
+		check('끔(기본) — 완료는 시작이 있어도 완료일 칸 하나다', single(off.containerEl, '예시 막대', wed) && single(off.containerEl, '늦게 끝낸 일', thu) && single(off.containerEl, '기한 없이 끝낸 일', thu), JSON.stringify(span(off.containerEl, '늦게 끝낸 일')));
+		check('끔 — 완료일이 없으면 기한 칸 하나다', single(off.containerEl, '완료일 없는 완료', thu));
+		check('끔 — 미완 막대는 그대로다', bar(off.containerEl, '이어진 할 일', 2));
+		off.view.unload();
+
+		resetStubs();
+		const on = await mountCalendar12(host(), lines, { itemsPerDay: '20', taskDoneFromStart: true });
+		const c = on.containerEl;
+		check('켬 — 예시 줄은 시작부터 완료일까지 막대다(12-17~12-18 꼴)', bar(c, '예시 막대', 1), JSON.stringify(span(c, '예시 막대')));
+		check('켬 — 완료 막대에도 완료 표식이 붙는다(is-span 과 is-done 이 함께)', taskPieces(c, '예시 막대').every((p) => p.taskEl.hasClass('is-done') && p.taskEl.hasClass('is-span')));
+		check('켬 — 막대 끝은 기한이 아니라 완료일이다(늦게 끝낸 일)', bar(c, '늦게 끝낸 일', 2) && tasksOn(c, tue).indexOf('늦게 끝낸 일') !== -1, JSON.stringify(span(c, '늦게 끝낸 일')));
+		check('켬 — 시작이 완료일보다 늦으면 완료일 칸 하나다', single(c, '거꾸로 끝낸 일', tue), JSON.stringify(span(c, '거꾸로 끝낸 일')));
+		check('켬 — 시작과 완료일이 같은 날이면 칸 하나다(막대 표식 없음)', single(c, '같은 날 끝낸 일', wed));
+		check('켬 — 기한 없이 시작·완료만 있어도 막대다', bar(c, '기한 없이 끝낸 일', 2), JSON.stringify(span(c, '기한 없이 끝낸 일')));
+		check('켬 — 완료일이 없으면 기한까지 막대다', bar(c, '완료일 없는 완료', 2), JSON.stringify(span(c, '완료일 없는 완료')));
+		check('켬 — 시작만 있는 완료는 그리지 않는다', taskPieces(c, '시작만 있는 완료').length === 0);
+		check('켬 — 취소는 넣지 않는다(취소일 칸 하나)', single(c, '취소에 시작', thu), JSON.stringify(span(c, '취소에 시작')));
+		check('켬 — 미완 막대는 그대로다', bar(c, '이어진 할 일', 2));
+		check('켬 — 반복 회차도 같은 규칙이고 글자에 반복 규칙이 남지 않는다', bar(c, '반복 회차', 1), JSON.stringify(span(c, '반복 회차')));
+
+		const optionFor = (showTasks) => flatOptions(on.registration.options(makeConfig({ stored: { showTasks } }))).find((o) => o.key === 'taskDoneFromStart');
+		const option = optionFor('files');
+		check('옵션은 토글이고 기본은 끔이다', !!option && option.type === 'toggle' && option.default === false);
+		check('옵션은 태스크 묶음에서 노트 이름 바로 뒤다', (() => {
+			const group = on.registration.options(makeConfig()).find((o) => o.type === 'group' && o.items.some((item) => item.key === 'taskDoneFromStart'));
+			return !!group && group.items.map((item) => item.key).join(',') === 'showTasks,taskNoteName,taskDoneFromStart';
+		})());
+		check('파일만 보일 때는 감춰진다', !!option && option.shouldHide() === true);
+		check('태스크를 보이면 선다(태스크만·둘 다·예전 켬)', ['tasks', 'both', true].every((value) => optionFor(value).shouldHide() === false));
+		on.view.unload();
+	}
+
+	resetStubs();
+	{
+		const today = todayDate();
+		const lines = [
+			`- [ ] 어제 기한 📅 ${isoOf(shiftDay(today, -1))}`,
+			`- [x] 지난 완료 막대 🛫 ${isoOf(shiftDay(today, -6))} 📅 ${isoOf(shiftDay(today, -4))} ✅ ${isoOf(shiftDay(today, -3))}`,
+			`- [ ] 지난 미완 막대 🛫 ${isoOf(shiftDay(today, -6))} 📅 ${isoOf(shiftDay(today, -2))}`,
+		];
+		const label = async (stored) => {
+			resetStubs();
+			const mounted = await mountCalendar12([calEntry('업무 노트', isoOf(dayOfMonth(2)))], lines, stored);
+			const value = mounted.containerEl.find('bases-plus-cal-overdue').attrs['aria-label'];
+			mounted.view.unload();
+			return value;
+		};
+		const offLabel = await label({});
+		const onLabel = await label({ taskDoneFromStart: true });
+		check('지난 미완료 개수는 옵션과 무관하다', offLabel === 'Overdue tasks (2)' && onLabel === offLabel, `${offLabel} / ${onLabel}`);
+	}
+
+	resetStubs();
+	{
+		const tue = weekSafeFrom();
+		const { view, containerEl } = await mountCalendar12([calEntry('업무 노트', isoOf(dayOfMonth(2)))], [
+			`- [ ] 같은 주 할 일 🛫 ${isoOf(tue)} 📅 ${isoOf(shiftDay(tue, 2))}`,
+			`- [x] 두 주 걸친 완료 🛫 ${isoOf(tue)} ✅ ${isoOf(shiftDay(tue, 7))}`,
+			`- [x] 오래전 시작한 완료 🛫 ${isoOf(shiftDay(tue, -60))} ✅ ${isoOf(shiftDay(tue, 1))}`,
+		], { itemsPerDay: '20', taskDoneFromStart: true });
+		const pieces = taskPieces(containerEl, '두 주 걸친 완료');
+		check('주 경계에서 두 조각이 된다', pieces.length === 2, String(pieces.length));
+		check('앞 조각은 끝이, 뒤 조각은 시작이 끊겼다',
+			pieces.length === 2 && pieces[0].taskEl.hasClass('is-clipped-end') && !pieces[0].taskEl.hasClass('is-clipped-start') &&
+			pieces[1].taskEl.hasClass('is-clipped-start') && !pieces[1].taskEl.hasClass('is-clipped-end'));
+		const open = taskPieces(containerEl, '같은 주 할 일')[0];
+		check('완료 막대는 같은 주 할 일 막대보다 아래 줄이다', !!open && pieces.length === 2 && pieces[0].lane > open.lane, JSON.stringify({ open: open && open.lane, done: pieces.map((p) => p.lane) }));
+		const old = taskPieces(containerEl, '오래전 시작한 완료');
+		const weeks = old.map((p) => p.weekIndex);
+		check('오래전 시작한 완료는 보이는 첫 주부터 끝난 주까지 주마다 한 조각이다',
+			old.length > 0 && weeks.every((week, at) => week === at) && old.slice(0, -1).every((p) => p.taskEl.hasClass('is-clipped-end')) &&
+			old[old.length - 1].taskEl.hasClass('is-clipped-start') && !old[old.length - 1].taskEl.hasClass('is-clipped-end'),
+			JSON.stringify(old.map((p) => [p.weekIndex, p.from, p.to])));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		const tue = weekSafeFrom();
+		const wed = shiftDay(tue, 1);
+		const entries = [calEntry('업무 노트', isoOf(dayOfMonth(2)))];
+		const { view, containerEl, app } = await mountCalendar12(entries, [`- [x] 바꿔 볼 막대 🛫 ${isoOf(tue)} ✅ ${isoOf(wed)}`]);
+		const pieces = () => taskPieces(containerEl, '바꿔 볼 막대');
+		check('(전제) 끔에서는 칸 하나다', pieces().length === 1 && pieces()[0].from === pieces()[0].to);
+		const reads = app.vault.reads.length;
+
+		view.config.set('taskDoneFromStart', true);
+		view.data = new BasesQueryResult(entries, CAL_PROPS);
+		view.onDataUpdated();
+		await new Promise((resolve) => setTimeout(resolve, 260));
+		layoutCalendar(containerEl);
+		check('켜면 다음 그리기에 막대가 된다', pieces().length === 1 && pieces()[0].to - pieces()[0].from === 1, JSON.stringify(pieces().map((p) => [p.from, p.to])));
+		check('(전제) 본문은 다시 읽지 않았다 — 모은 결과는 캐시에서 왔다', app.vault.reads.length === reads, `${reads} → ${app.vault.reads.length}`);
+
+		view.config.set('taskDoneFromStart', false);
+		view.onDataUpdated();
+		layoutCalendar(containerEl);
+		check('끄면 data 가 그대로여도 칸 하나로 돌아온다', pieces().length === 1 && pieces()[0].from === pieces()[0].to, JSON.stringify(pieces().map((p) => [p.from, p.to])));
+		view.unload();
+	}
+
+	resetStubs();
+	{
+		const tue = weekSafeFrom();
+		const wed = shiftDay(tue, 1);
+		const thu = shiftDay(tue, 2);
+		const moment = (date) => ({ format: () => isoOf(date) });
+		const mountTasks = async (stored) => {
+			resetStubs();
+			const entry = calEntry('업무 노트', isoOf(dayOfMonth(2)));
+			const made = makeApp('visible', null, CAL_TYPES);
+			class PluginTask {
+				constructor(description, symbol, dates, line) {
+					this.description = description;
+					this.status = { symbol };
+					this._startDate = dates.start || null;
+					this._dueDate = dates.due || null;
+					this._doneDate = dates.done || null;
+					this._cancelledDate = dates.cancelled || null;
+					this.taskLocation = { path: entry.file.path, lineNumber: line };
+				}
+				get startDate() { return this._startDate ? moment(this._startDate) : null; }
+				get dueDate() { return this._dueDate ? moment(this._dueDate) : null; }
+				get doneDate() { return this._doneDate ? moment(this._doneDate) : null; }
+				get cancelledDate() { return this._cancelledDate ? moment(this._cancelledDate) : null; }
+			}
+			made.app.workspace.on('obsidian-tasks-plugin:request-cache-update', (callback) => {
+				callback({
+					tasks: [
+						new PluginTask('Tasks 가 준 완료 막대', 'x', { start: tue, due: wed, done: thu }, 3),
+						new PluginTask('Tasks 가 준 취소', '-', { start: tue, cancelled: thu }, 4),
+						new PluginTask('Tasks 가 준 시작만 완료', 'x', { start: tue }, 5),
+						Object.assign(new PluginTask('Tasks 가 준 위치 없는 일', ' ', { due: wed }, 6), { taskLocation: undefined }),
+					],
+					state: 'Warm',
+				});
+			});
+			const exported = require(BUNDLE);
+			const PluginClass = exported.default || exported;
+			const plugin = new PluginClass(made.app, { id: 'bases-plus' });
+			await plugin.onload();
+			const registration = plugin.basesViews.find((item) => item.id === 'bases-plus-calendar').registration;
+			const containerEl = new FakeEl('div', 'bases-view');
+			const view = registration.factory({ app: made.app }, containerEl);
+			view.config = makeConfig({ stored: Object.assign({ startDate: 'note.start', endDate: 'note.end', showTasks: 'both' }, stored) });
+			view.allProperties = CAL_PROPS;
+			view.data = new BasesQueryResult([entry], CAL_PROPS);
+			made.app.vault.files[entry.file.path] = entry.file;
+			view.onDataUpdated();
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			layoutCalendar(containerEl);
+			return { view, containerEl };
+		};
+
+		const off = await mountTasks({});
+		check('Tasks 캐시 · 끔 — 완료는 완료일(getter) 칸 하나다', tasksOn(off.containerEl, thu).indexOf('Tasks 가 준 완료 막대') !== -1 && taskPieces(off.containerEl, 'Tasks 가 준 완료 막대').every((p) => p.from === p.to));
+		off.view.unload();
+
+		const on = await mountTasks({ taskDoneFromStart: true });
+		const done = taskPieces(on.containerEl, 'Tasks 가 준 완료 막대');
+		check('Tasks 캐시 · 켬 — 시작일부터 완료일(getter)까지 막대다', done.length === 1 && done[0].to - done[0].from === 2 && done[0].taskEl.hasClass('is-span'), JSON.stringify(done.map((p) => [p.from, p.to])));
+		check('Tasks 캐시 · 켬 — 취소는 취소일 칸 하나다', tasksOn(on.containerEl, thu).indexOf('Tasks 가 준 취소') !== -1 && taskPieces(on.containerEl, 'Tasks 가 준 취소').every((p) => p.from === p.to));
+		check('Tasks 캐시 · 켬 — 시작만 있는 완료는 그리지 않는다', taskPieces(on.containerEl, 'Tasks 가 준 시작만 완료').length === 0);
+		check('Tasks 캐시 — 위치를 못 읽는 태스크는 버리고 나머지는 선다',
+			taskPieces(on.containerEl, 'Tasks 가 준 위치 없는 일').length === 0 && taskCount(on.containerEl) === 2, String(taskCount(on.containerEl)));
+		on.view.unload();
+	}
+
+	console.log('\n[409] 자체 파서 설명 — 반복 규칙(🔁)을 통째로 뗀다(Tasks 가 반복 규칙으로 읽는 줄에서는 Tasks 경로 description 과 같은 글자)');
+	resetStubs();
+	{
+		const at = dayOfMonth(14);
+		const { view, containerEl } = await mountCalendar12([calEntry('업무 노트', isoOf(dayOfMonth(2)))], [
+			`- [ ] 주간 회의 🔁 every week when done 📅 ${isoOf(at)}`,
+			`- [ ] 격주 보고 🔁 every 2 weeks on Monday, Friday 📅 ${isoOf(at)}`,
+			`- [ ] 끝에 둔 반복 📅 ${isoOf(at)} 🔁 every day`,
+			`- [ ] 변형 선택자 🔁️ every month 📅 ${isoOf(at)}`,
+			`- [ ] 우선순위 ⏫ 정리 📅 ${isoOf(at)} ^abc-1`,
+			`- [ ] 한글 뒤 🔁 every week 설명 📅 ${isoOf(at)}`,
+			`- [ ] 느낌표 🔁 every week! 📅 ${isoOf(at)}`,
+		], { itemsPerDay: '20' });
+		const texts = tasksOn(containerEl, at);
+		for (const expected of ['주간 회의', '격주 보고', '끝에 둔 반복', '변형 선택자', '우선순위 정리', '한글 뒤 설명', '느낌표']) {
+			check(`"${expected}" 로 선다`, texts.indexOf(expected) !== -1, texts.join(' | '));
+		}
 		view.unload();
 	}
 
@@ -13143,7 +13359,7 @@ async function beforeTitleTests() {
 	const shown = (el) => !!el && !isHidden(el);
 	const gone = (el) => !el || isHidden(el);
 
-	console.log('\n[301] 칸반 — 제목 앞자리는 달력과 같은 규칙이다 (1.2 요구 14 · 칸반 기준 F 7번)');
+	console.log('\n[301] 칸반 — 제목 앞자리는 달력과 같은 규칙이다 (1.2 요구 14 · 칸반 기준 F 9번)');
 	resetStubs();
 	{
 		const a = kbEntry('A', '진행중', null, false);
@@ -13219,7 +13435,7 @@ async function beforeTitleTests() {
 		mounted.view.unload();
 	}
 
-	console.log('\n[302] 칸반 — `Checkbox on notes without it` 은 체크박스 속성일 때만 보인다 (칸반 기준 F 8번)');
+	console.log('\n[302] 칸반 — `Checkbox on notes without it` 은 체크박스 속성일 때만 보인다 (칸반 기준 F 10번)');
 	resetStubs();
 	{
 		const mounted = await mountKanban([kbEntry('A', '진행중')], [kbGroup('진행중', [kbEntry('A', '진행중')])]);
@@ -14183,7 +14399,7 @@ async function optionGroupTests() {
 		check('빈 묶음이 없고 묶음 안에 묶음이 없다', groups.every((o) => o.items.length > 0 && o.items.every((item) => item.type !== 'group')));
 
 		const before = {
-			calendar: 'startDate,endDate,inProgressProperty,inProgressValue,calendarView,itemsPerDay,weekStart,wrapItems,showTasks,taskNoteName,colorBy,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,openMode',
+			calendar: 'startDate,endDate,inProgressProperty,inProgressValue,calendarView,itemsPerDay,weekStart,wrapItems,showTasks,taskNoteName,taskDoneFromStart,colorBy,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,openMode',
 			kanban: 'openMode,cardLimit,cardsPerColumn,titleLines,cardHeight,propertyDisplay,showEmptyProperties,checkboxProperty,checkboxWhenMissing,listProperty,groupValueProperty',
 			table: 'openMode,rowLimit,pageSize,groupSize,manualOrderEnabled,groupOrderEnabled,groupValueProperty',
 			timeline: 'startDate,endDate,inProgressProperty,inProgressValue,openMode,rowLimit,pageSize,groupSize,manualOrderEnabled,groupOrderEnabled,groupValueProperty,colorBy,barLabel1,barLabel2,barLabel3,barLabel,showOutlinks,showBacklinks',

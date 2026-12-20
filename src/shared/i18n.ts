@@ -119,6 +119,7 @@ const KO: Record<string, string> = {
 	'Toggle checkbox': '체크박스 켜기/끄기',
 	'Change value': '값 바꾸기',
 	'Note name on tasks': '태스크에 노트 이름',
+	'Completed tasks from start': '완료 태스크도 시작부터',
 	'Overdue tasks': '지난 미완료 태스크',
 	'Overdue tasks ({{count}})': '지난 미완료 태스크 ({{count}})',
 	'No overdue tasks.': '지난 미완료 태스크가 없습니다.',

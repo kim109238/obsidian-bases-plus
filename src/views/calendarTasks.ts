@@ -2,14 +2,22 @@ import type { App, CachedMetadata, Events, EventRef, TFile } from 'obsidian';
 import type { TaskStatus } from './calendarGrid';
 import { parseDateText } from './dateText';
 
-export interface CalendarTask {
+export interface TaskDates {
+	start: Date | null;
+	due: Date | null;
+	done: Date | null;
+	cancelled: Date | null;
+}
+
+export interface CalendarTask extends TaskDates {
 	path: string;
 	line: number;
 	status: TaskStatus;
 	text: string;
-	date: Date;
-	start: Date;
-	due: Date | null;
+}
+
+export interface TaskSpanRule {
+	doneFromStart: boolean;
 }
 
 const TASKS_CACHE_EVENT = 'obsidian-tasks-plugin:cache-update';
@@ -122,17 +130,8 @@ export class CalendarTaskSource {
 
 		for (const line of lines) {
 			const parsed = parseTaskLine(rows[line] ?? '');
-			if (!parsed || !parsed.date) continue;
-
-			tasks.push({
-				path: file.path,
-				line: line + 1,
-				status: parsed.status,
-				text: parsed.text,
-				date: parsed.date,
-				start: parsed.start ?? parsed.date,
-				due: parsed.due,
-			});
+			const task = parsed ? taskFrom(file.path, line + 1, parsed.status, parsed.text, parsed) : null;
+			if (task) tasks.push(task);
 		}
 
 		this.parsed.set(file.path, { mtime, tasks });
@@ -141,29 +140,26 @@ export class CalendarTaskSource {
 	}
 }
 
-export function parseTaskLine(
-	line: string
-): { status: TaskStatus; text: string; date: Date | null; start: Date | null; due: Date | null } | null {
+export function parseTaskLine(line: string): ({ status: TaskStatus; text: string } & TaskDates) | null {
 	const match = /^\s*(?:[-*+]|\d+[.)])\s+\[(.)\]\s*(.*)$/.exec(line);
 	if (!match) return null;
 
 	const body = match[2];
-	const status = taskStatusOf(match[1]);
-	const due = emojiDate(body, '📅');
-	const span = taskSpanFor(status, {
-		start: emojiDate(body, '🛫'),
-		due,
-		done: emojiDate(body, '✅'),
-		cancelled: emojiDate(body, '❌'),
-	});
 
 	return {
-		status,
+		status: taskStatusOf(match[1]),
 		text: cleanTaskText(body),
-		date: span ? span.end : null,
-		start: span ? span.start : null,
-		due,
+		start: emojiDate(body, '🛫'),
+		due: emojiDate(body, '📅'),
+		done: emojiDate(body, '✅'),
+		cancelled: emojiDate(body, '❌'),
 	};
+}
+
+function taskFrom(path: string, line: number, status: TaskStatus, text: string, dates: TaskDates): CalendarTask | null {
+	if (!taskDateFor(status, dates)) return null;
+
+	return { path, line, status, text, start: dates.start, due: dates.due, done: dates.done, cancelled: dates.cancelled };
 }
 
 export function taskDateFor(
@@ -176,16 +172,12 @@ export function taskDateFor(
 	return dates.due;
 }
 
-export function taskSpanFor(
-	status: TaskStatus,
-	dates: { start: Date | null; due: Date | null; done: Date | null; cancelled: Date | null }
-): { start: Date; end: Date } | null {
+export function taskSpanFor(status: TaskStatus, dates: TaskDates, rule: TaskSpanRule): { start: Date; end: Date } | null {
 	const cell = taskDateFor(status, dates);
 	if (!cell) return null;
 
-	if (status === 'todo' && dates.start && dates.due && dates.start.getTime() < dates.due.getTime()) {
-		return { start: dates.start, end: dates.due };
-	}
+	const spans = status === 'todo' || (status === 'done' && rule.doneFromStart);
+	if (spans && dates.start && dates.start.getTime() < cell.getTime()) return { start: dates.start, end: cell };
 
 	return { start: cell, end: cell };
 }
@@ -205,7 +197,8 @@ function emojiDate(text: string, mark: string): Date | null {
 
 function cleanTaskText(text: string): string {
 	return text
-		.replace(/[📅🛫➕⏳✅❌🔁🆔⛔]\s*\S*/gu, ' ')
+		.replace(/🔁\uFE0F?\s*[a-zA-Z0-9, !]*/gu, ' ')
+		.replace(/[📅🛫➕⏳✅❌🆔⛔]\s*\S*/gu, ' ')
 		.replace(/[🔺⏫🔼🔽⏬]/gu, ' ')
 		.replace(/\s*\^[A-Za-z0-9-]+\s*$/, '')
 		.replace(/\s+/g, ' ')
@@ -260,26 +253,21 @@ function readPluginTask(raw: unknown): CalendarTask | null {
 	} | null;
 	if (!task) return null;
 
-	const status = pluginStatusOf(task.status);
-	const due = readMomentDate(task.dueDate);
-	const span = taskSpanFor(status, {
-		start: readMomentDate(task.startDate),
-		due,
-		done: readMomentDate(task.doneDate),
-		cancelled: readMomentDate(task.cancelledDate),
-	});
 	const path = firstString(task.taskLocation?.path, task.taskLocation?._path, task.path);
-	if (!span || !path) return null;
+	if (!path) return null;
 
-	return {
+	return taskFrom(
 		path,
-		line: typeof task.lineNumber === 'number' ? task.lineNumber : numberOr(task.taskLocation?.lineNumber, 0),
-		status,
-		text: typeof task.description === 'string' ? task.description : '',
-		date: span.end,
-		start: span.start,
-		due,
-	};
+		typeof task.lineNumber === 'number' ? task.lineNumber : numberOr(task.taskLocation?.lineNumber, 0),
+		pluginStatusOf(task.status),
+		typeof task.description === 'string' ? task.description : '',
+		{
+			start: readMomentDate(task.startDate),
+			due: readMomentDate(task.dueDate),
+			done: readMomentDate(task.doneDate),
+			cancelled: readMomentDate(task.cancelledDate),
+		}
+	);
 }
 
 function pluginStatusOf(status: { symbol?: unknown; type?: unknown } | undefined): TaskStatus {

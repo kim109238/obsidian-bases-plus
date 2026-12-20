@@ -362,11 +362,22 @@ function calendarEntries() {
 	}));
 }
 
-function calendarVault(entries, ends) {
+function calendarVault(entries, ends, tasks) {
 	const host = entries[0].file;
 	const contents = {};
 	const caches = {};
 	const { done, cancelled } = ends || { done: 16, cancelled: 17 };
+
+	if (tasks) {
+		contents[host.path] = tasks.join('\n');
+		caches[host.path] = {
+			listItems: tasks.map((line, at) => ({ task: /\[(.)\]/.exec(line)[1], position: { start: { line: at } } })),
+		};
+		const files = {};
+		for (const entry of entries) files[entry.file.path] = entry.file;
+
+		return { files, caches, contents };
+	}
 
 	contents[host.path] = [
 		'# 업무',
@@ -392,7 +403,7 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 320));
 
 async function mountCalendar(stored, properties, sample) {
 	const entries = sample ? sample.entries : calendarEntries();
-	const vault = calendarVault(entries, sample && sample.ends);
+	const vault = calendarVault(entries, sample && sample.ends, sample && sample.tasks);
 	const mounted = await mountView(
 		Object.assign({}, CALENDAR_STORED, stored),
 		{ data: entries, properties: properties || CALENDAR_PROPS },
@@ -848,6 +859,27 @@ const MODES = {
 		});
 
 		return serialize(containerEl);
+	},
+
+	async calendarTaskSpans() {
+		return atToday(README_TODAY, async () => {
+			const entries = calendarEntries().filter((entry) => entry.file.basename === '기획 시나리오');
+			const tasks = [
+				'# 업무',
+				`- [ ] 이어진 할 일 🛫 ${calDay(10)} 📅 ${calDay(12)}`,
+				`- [x] 끝낸 막대 🛫 ${calDay(10)} 📅 ${calDay(12)} ✅ ${calDay(12)}`,
+				`- [x] 늦게 끝낸 일 🛫 ${calDay(11)} 📅 ${calDay(12)} ✅ ${calDay(14)}`,
+				`- [-] 취소한 일 🛫 ${calDay(10)} ❌ ${calDay(12)}`,
+				`- [x] 하루에 끝낸 일 ✅ ${calDay(13)}`,
+				`- [x] 주를 넘긴 완료 🛫 ${calDay(13)} ✅ ${calDay(18)}`,
+			].filter((line) => line.startsWith('- '));
+			const stored = { showTasks: 'both', itemsPerDay: '8' };
+			const off = await mountCalendar(stored, ['file.name'], { entries, tasks });
+			const on = await mountCalendar(Object.assign({ taskDoneFromStart: true }, stored), ['file.name'], { entries, tasks });
+
+			return `<div class="lab">Completed tasks from start — 끔(기본)</div>${serializeWithGlyphs(off.containerEl)}` +
+				`<div class="lab">Completed tasks from start — 켬</div>${serializeWithGlyphs(on.containerEl)}`;
+		});
 	},
 
 	async calendarTasksOnly() {
@@ -3368,7 +3400,7 @@ async function main() {
 
 	if (flag('shot')) {
 		const shotPath = path.resolve(OUT_DIR, flagValue('shot', `${mode}.png`));
-		const height = { autoWidth: 240, autoWidthSingle: 200, chipsEditing: 240, groupMove: 300, chips: 240, compare: 330, modal: 620, modalNotice: 620, modalLayers: 620, embed: 380, paged: 220, ordering: 200, grouped: 240, groupedPaged: 240, tableReadme: 240, valueOrder: 320, timeline: 260, timelineWide: 260, timelineScrolled: 260, timelineScrolledGroup: 340, timelineOrdering: 260, timelineFill: 260, timelineWeek: 260, timelineGroupOrder: 340, timelineRegression: 900, timelineWeekWide: 260, timelineOutlinks: 320, timelineOutlinksEmbed: 340, timelineOutlinksEmbedCollapsed: 260, timelineColorModal: 440, timelineColor: 260, timelineDefault: 260, timelineDefaultPicked: 260, colorPair: 1000, timelineGrouped: 340, calendar: 700, calendarReadme: 700, calendarStates: 760, calendarExpanded: 740, calendarWeek: 340, calendarEmbed: 340, calendarPicker: 380, calendarPlain: 700, kanban: 560, kanbanLocked: 560, kanbanEmbed: 560, kanbanTitles: 1000, kanbanColors: 560, kanbanLook: 760, kanbanHeights: 1180, kanbanDragging: 560, kanbanEditing: 1060, kanbanReadme: 262, calendarProgress: 700, calendarTasksOnly: 700, progressPair: 1000, graph: 300, graphDense: 300, graphSeries: 320, graphRangeZero: 300, graphRangeData: 300, graphRangeManual: 320, graphSized: 240, graphEmpty: 120, graphEmbed: 620, graphLegendOff: 300, graphWindow: 300 }[mode] || 240;
+		const height = { autoWidth: 240, autoWidthSingle: 200, chipsEditing: 240, groupMove: 300, chips: 240, compare: 330, modal: 620, modalNotice: 620, modalLayers: 620, embed: 380, paged: 220, ordering: 200, grouped: 240, groupedPaged: 240, tableReadme: 240, valueOrder: 320, timeline: 260, timelineWide: 260, timelineScrolled: 260, timelineScrolledGroup: 340, timelineOrdering: 260, timelineFill: 260, timelineWeek: 260, timelineGroupOrder: 340, timelineRegression: 900, timelineWeekWide: 260, timelineOutlinks: 320, timelineOutlinksEmbed: 340, timelineOutlinksEmbedCollapsed: 260, timelineColorModal: 440, timelineColor: 260, timelineDefault: 260, timelineDefaultPicked: 260, colorPair: 1000, timelineGrouped: 340, calendar: 700, calendarReadme: 700, calendarStates: 760, calendarExpanded: 740, calendarWeek: 340, calendarEmbed: 340, calendarPicker: 380, calendarPlain: 700, kanban: 560, kanbanLocked: 560, kanbanEmbed: 560, kanbanTitles: 1000, kanbanColors: 560, kanbanLook: 760, kanbanHeights: 1180, kanbanDragging: 560, kanbanEditing: 1060, kanbanReadme: 262, calendarProgress: 700, calendarTasksOnly: 700, calendarTaskSpans: 1350, progressPair: 1000, graph: 300, graphDense: 300, graphSeries: 320, graphRangeZero: 300, graphRangeData: 300, graphRangeManual: 320, graphSized: 240, graphEmpty: 120, graphEmbed: 620, graphLegendOff: 300, graphWindow: 300 }[mode] || 240;
 		runChrome([`--window-size=${parseInt(flagValue('width', '900px'), 10) + 20},${height}`, `--screenshot=${shotPath}`, `file://${pagePath}`]);
 		console.log('스크린샷:', shotPath);
 	}

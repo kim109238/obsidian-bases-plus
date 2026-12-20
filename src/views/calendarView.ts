@@ -71,7 +71,7 @@ import {
 import { OPTION_GROUPS, optionGroup, readConfigProperty } from '../shared/viewConfig';
 import { CARD_GLYPHS, createCardPropRow, holdCardPick, pickCardValue, releaseCardPicks, renderCardPill, renderCardProps } from '../shared/cardBody';
 import type { CardPropRow, CardPropsHost } from '../shared/cardBody';
-import { CalendarTaskSource } from './calendarTasks';
+import { CalendarTaskSource, taskSpanFor } from './calendarTasks';
 import type { CalendarTask } from './calendarTasks';
 import { openPeriodPicker } from './calendarPeriodPicker';
 import { countOverdue, openOverdueList, overdueTasks } from './calendarOverdue';
@@ -93,6 +93,7 @@ const PROPERTY_DISPLAY_KEY = 'propertyDisplay';
 const SHOW_EMPTY_KEY = 'showEmptyProperties';
 const OPEN_MODE_KEY = 'openMode';
 const TASK_NOTE_KEY = 'taskNoteName';
+const TASK_DONE_FROM_START_KEY = 'taskDoneFromStart';
 
 const DEFAULT_ITEMS_PER_DAY = 3;
 const CLICK_AFTER_DRAG_MS = 250;
@@ -1210,16 +1211,20 @@ export class PlusCalendarView extends BasesView {
 		if (kinds === 'files') return out;
 
 		let taskIndex = 0;
+		const spanRule = { doneFromStart: this.config.get(TASK_DONE_FROM_START_KEY) === true };
 		this.taskMap.forEach((tasks, path) => {
 			for (const task of tasks) {
+				const span = taskSpanFor(task.status, task, spanRule);
+				if (!span) continue;
+
 				const id = `${path}#${task.line}`;
 
 				this.taskFiles.set(id, path);
 				out.push({
 					id,
 					kind: 'task',
-					start: task.start,
-					end: task.date,
+					start: span.start,
+					end: span.end,
 					extended: false,
 					label: task.text,
 					status: task.status,
@@ -1427,6 +1432,12 @@ function isDateCandidate(app: App, property: BasesPropertyId): boolean {
 }
 
 export function calendarViewOptions(app: App, config?: BasesViewConfig): BasesAllOptions[] {
+	const tasksHidden = (): boolean => {
+		const raw = config?.get(SHOW_TASKS_KEY);
+
+		return !(raw === 'tasks' || raw === 'both' || raw === true);
+	};
+
 	return [
 		{
 			type: 'property',
@@ -1525,11 +1536,14 @@ export function calendarViewOptions(app: App, config?: BasesViewConfig): BasesAl
 				key: TASK_NOTE_KEY,
 				displayName: t('Note name on tasks'),
 				default: false,
-				shouldHide: () => {
-					const raw = config?.get(SHOW_TASKS_KEY);
-
-					return !(raw === 'tasks' || raw === 'both' || raw === true);
-				},
+				shouldHide: tasksHidden,
+			},
+			{
+				type: 'toggle',
+				key: TASK_DONE_FROM_START_KEY,
+				displayName: t('Completed tasks from start'),
+				default: false,
+				shouldHide: tasksHidden,
 			},
 		]),
 		optionGroup(OPTION_GROUPS.inProgress, [
@@ -1569,4 +1583,5 @@ export {
 	PROPERTY_DISPLAY_KEY,
 	SHOW_EMPTY_KEY,
 	TASK_NOTE_KEY,
+	TASK_DONE_FROM_START_KEY,
 };

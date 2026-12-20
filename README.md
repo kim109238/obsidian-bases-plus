@@ -76,6 +76,7 @@ Keeps the basics of Obsidian's Bases views and adds the views you need, so you c
 - An open task that also has a start (🛫) date spans from its start to its due date
 - Within a day, open items sit above finished ones
 - `Note name on tasks`: show the note's name after each task
+- `Completed tasks from start`: a done task that has a start (🛫) date also spans from its start to its done date (off by default)
 - `Overdue tasks` button at the right of the header: a list of tasks past their due date — click one to open its note
 - Drag an item by its title to move its dates, start and end together
 
